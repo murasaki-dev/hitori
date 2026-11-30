@@ -1,0 +1,325 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Hitori Cookie Sync</title>
+    <style>
+      :root {
+        color-scheme: light dark;
+        --bg: #ffffff;
+        --fg: #1a1d21;
+        --muted: #5f6b76;
+        --border: #d5dbe1;
+        --field: #f7f9fb;
+        --accent: #2f6f4f;
+        --accent-fg: #ffffff;
+        --danger: #b3261e;
+        --success: #1f7a3f;
+        --help-bg: #f1f5f3;
+        --focus: #4f8f6d;
+      }
+
+      @media (prefers-color-scheme: dark) {
+        :root {
+          --bg: #16191c;
+          --fg: #e7ebee;
+          --muted: #9aa6b1;
+          --border: #343b42;
+          --field: #1e2327;
+          --accent: #4f9f74;
+          --accent-fg: #0d1510;
+          --danger: #f28b82;
+          --success: #7bd39a;
+          --help-bg: #1c2226;
+          --focus: #6fbf92;
+        }
+      }
+
+      * {
+        box-sizing: border-box;
+      }
+
+      body {
+        width: 360px;
+        margin: 0;
+        background: var(--bg);
+        color: var(--fg);
+        font: 14px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+      }
+
+      main {
+        padding: 16px;
+        display: flex;
+        flex-direction: column;
+        gap: 14px;
+      }
+
+      h1 {
+        margin: 0;
+        font-size: 17px;
+        letter-spacing: 0.01em;
+      }
+
+      h2 {
+        margin: 0 0 6px;
+        font-size: 12px;
+        font-weight: 600;
+        text-transform: uppercase;
+        letter-spacing: 0.06em;
+        color: var(--muted);
+      }
+
+      .sub {
+        margin: 4px 0 0;
+        color: var(--muted);
+        font-size: 12px;
+      }
+
+      form {
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+      }
+
+      label {
+        font-size: 12px;
+        font-weight: 600;
+        color: var(--muted);
+      }
+
+      input[type="url"],
+      input[type="password"],
+      input[type="text"] {
+        width: 100%;
+        min-height: 34px;
+        padding: 7px 9px;
+        border: 1px solid var(--border);
+        border-radius: 7px;
+        background: var(--field);
+        color: var(--fg);
+        font: inherit;
+      }
+
+      input:focus-visible,
+      button:focus-visible {
+        outline: 2px solid var(--focus);
+        outline-offset: 1px;
+      }
+
+      .hint {
+        margin: -2px 0 2px;
+        font-size: 11px;
+        color: var(--muted);
+      }
+
+      .token-row {
+        display: flex;
+        gap: 6px;
+      }
+
+      .token-row input {
+        flex: 1 1 auto;
+        min-width: 0;
+      }
+
+      button {
+        border: 1px solid var(--border);
+        border-radius: 7px;
+        background: var(--field);
+        color: var(--fg);
+        font: inherit;
+        font-weight: 600;
+        padding: 7px 11px;
+        cursor: pointer;
+      }
+
+      button:hover:not(:disabled) {
+        border-color: var(--focus);
+      }
+
+      button:disabled {
+        opacity: 0.55;
+        cursor: default;
+      }
+
+      button.ghost {
+        flex: 0 0 auto;
+        min-width: 58px;
+        font-weight: 500;
+      }
+
+      button.primary {
+        background: var(--accent);
+        border-color: var(--accent);
+        color: var(--accent-fg);
+      }
+
+      .check {
+        display: flex;
+        align-items: center;
+        gap: 7px;
+        margin-top: 4px;
+        font-size: 13px;
+        font-weight: 500;
+        color: var(--fg);
+        cursor: pointer;
+      }
+
+      .check input {
+        margin: 0;
+        accent-color: var(--accent);
+      }
+
+      .services {
+        display: flex;
+        flex-direction: column;
+        gap: 2px;
+      }
+
+      .group-label {
+        margin-top: 2px;
+        font-size: 12px;
+        font-weight: 600;
+        color: var(--muted);
+      }
+
+      .actions {
+        display: flex;
+        gap: 8px;
+        margin-top: 6px;
+      }
+
+      .actions .primary {
+        flex: 1 1 auto;
+      }
+
+      .status {
+        min-height: 2.6em;
+        margin: 0;
+        padding: 8px 10px;
+        border: 1px solid var(--border);
+        border-radius: 7px;
+        background: var(--help-bg);
+        font-size: 12px;
+        overflow-wrap: anywhere;
+        white-space: pre-line;
+      }
+
+      .status[data-kind="error"] {
+        color: var(--danger);
+        border-color: var(--danger);
+      }
+
+      .status[data-kind="success"] {
+        color: var(--success);
+      }
+
+      .help {
+        border-top: 1px solid var(--border);
+        padding-top: 10px;
+      }
+
+      .help ul {
+        margin: 0;
+        padding-left: 18px;
+        color: var(--muted);
+        font-size: 11.5px;
+      }
+
+      .help li + li {
+        margin-top: 4px;
+      }
+
+      code {
+        font: 11px/1.3 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+        background: var(--field);
+        border: 1px solid var(--border);
+        border-radius: 3px;
+        padding: 0 3px;
+      }
+    </style>
+  </head>
+  <body>
+    <main>
+      <header>
+        <h1>Hitori Cookie Sync</h1>
+        <p class="sub">Send your YouTube and Spotify sign-in cookies to your own Hitori server.</p>
+      </header>
+
+      <form id="settings-form" novalidate>
+        <label for="server-url">Server URL</label>
+        <input
+          id="server-url"
+          name="serverUrl"
+          type="url"
+          inputmode="url"
+          placeholder="http://192.168.0.171:8100"
+          autocomplete="url"
+          spellcheck="false"
+          required
+        />
+        <p class="hint">Include http:// or https://, for example http://192.168.0.171:8100</p>
+
+        <label for="token">Pairing token</label>
+        <div class="token-row">
+          <input
+            id="token"
+            name="token"
+            type="password"
+            placeholder="Paste the extension pairing token"
+            autocomplete="off"
+            spellcheck="false"
+            required
+          />
+          <button
+            type="button"
+            id="toggle-token"
+            class="ghost"
+            aria-pressed="false"
+            aria-label="Show pairing token"
+          >
+            Show
+          </button>
+        </div>
+
+        <span class="group-label">Services to sync</span>
+        <div class="services" role="group" aria-label="Services to sync">
+          <label class="check" for="sync-youtube">
+            <input type="checkbox" id="sync-youtube" checked />
+            <span>YouTube cookies</span>
+          </label>
+          <label class="check" for="sync-spotify">
+            <input type="checkbox" id="sync-spotify" checked />
+            <span>Spotify cookies</span>
+          </label>
+        </div>
+
+        <label class="check" for="auto-sync">
+          <input type="checkbox" id="auto-sync" />
+          <span>Auto-sync every 12 hours</span>
+        </label>
+
+        <div class="actions">
+          <button type="submit" id="save-sync" class="primary">Save &amp; sync</button>
+          <button type="button" id="sync-now">Sync now</button>
+        </div>
+      </form>
+
+      <p id="status" class="status" role="status" aria-live="polite">Loading settings…</p>
+
+      <section class="help">
+        <h2>How it works</h2>
+        <ul>
+          <li>No cookie export needed — the extension reads your YouTube and Spotify cookies directly from this browser.</li>
+          <li>It only reads <code>*.youtube.com</code> and <code>*.spotify.com</code> cookies and sends them to the Hitori URL you configure.</li>
+          <li>Spotify cookies let Obscura load full playlists beyond the 100-track unauthenticated limit.</li>
+          <li>Cookies never go anywhere else. Remove the pairing token in Hitori to revoke sync.</li>
+          <li>After updating the extension files, click <strong>Reload</strong> on <code>chrome://extensions</code>.</li>
+        </ul>
+      </section>
+    </main>
+
+    <script src="popup.js"></script>
+  </body>
+</html>

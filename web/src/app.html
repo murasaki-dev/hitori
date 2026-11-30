@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+	<head>
+		<meta charset="utf-8" />
+		<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+		<meta name="theme-color" content="#100e15" />
+		<link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+		<title>Hitori</title>
+		<script>
+			// Boot the cached appearance before the app renders so there is no flash
+			// of the wrong theme/opacity. The live copy is fetched from /api/appearance.
+			try {
+				var root = document.documentElement;
+				// Keep the boot defaults explicit: without them the dim layer and
+				// glass rules would flash before the store applies the live copy.
+				root.dataset.glass = 'off';
+				root.dataset.wallpaper = 'off';
+				var cached = JSON.parse(localStorage.getItem('hitori-appearance-v1') || 'null');
+				if (cached) {
+					var dark =
+						cached.theme === 'system'
+							? matchMedia('(prefers-color-scheme: dark)').matches
+							: cached.theme !== 'light';
+					// `!= null` keeps a configured 0 (no blur / no dim) instead of
+					// falling back to the default on every boot.
+					var opacity = cached.uiOpacity != null ? Number(cached.uiOpacity) : 94;
+					var blur = cached.glassBlur != null ? Number(cached.glassBlur) : 16;
+					var dim = cached.backgroundDim != null ? Number(cached.backgroundDim) : 35;
+					var playerbar = cached.nowPlayingOpacity != null ? Number(cached.nowPlayingOpacity) : 88;
+					var glassOn = blur > 0 && (opacity < 99.5 || playerbar < 99.5);
+					root.dataset.theme = dark ? 'dark' : 'light';
+					root.style.colorScheme = dark ? 'dark' : 'light';
+					root.style.setProperty('--hitori-opacity', opacity / 100);
+					root.style.setProperty('--hitori-glass-blur', blur + 'px');
+					root.style.setProperty('--hitori-bg-dim', dim / 100);
+					root.style.setProperty('--hitori-playerbar-opacity', playerbar / 100);
+					root.dataset.glass = glassOn ? 'on' : 'off';
+					root.dataset.wallpaper = cached.backgroundUrl ? 'on' : 'off';
+					if (cached.sidebarWidth) root.style.setProperty('--sidebar-width', cached.sidebarWidth + 'px');
+					if (cached.accentColor) root.style.setProperty('--accent', cached.accentColor);
+					if (cached.backgroundUrl)
+						root.style.setProperty(
+							'--hitori-wallpaper',
+							'url("' + String(cached.backgroundUrl).replaceAll('"', '%22') + '")'
+						);
+					if (cached.siteName) document.title = cached.siteName;
+				}
+			} catch (e) {
+				/* ignore a corrupt cache */
+			}
+		</script>
+		%sveltekit.head%
+	</head>
+	<body data-sveltekit-preload-data="hover">
+		<div style="display: contents">%sveltekit.body%</div>
+	</body>
+</html>

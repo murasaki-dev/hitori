@@ -1,0 +1,122 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+	<head>
+		<meta charset="utf-8" />
+		<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+		<meta name="theme-color" content="#100e15" />
+		<link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+		<title>Hitori</title>
+		<script>
+			// Boot the cached appearance before the app renders so there is no flash
+			// of the wrong theme/opacity. The live copy is fetched from /api/appearance.
+			try {
+				var root = document.documentElement;
+				// Keep the boot defaults explicit: without them the dim layer and
+				// glass rules would flash before the store applies the live copy.
+				root.dataset.glass = 'off';
+				root.dataset.wallpaper = 'off';
+				var cached = JSON.parse(localStorage.getItem('hitori-appearance-v1') || 'null');
+				if (cached) {
+					var dark =
+						cached.theme === 'system'
+							? matchMedia('(prefers-color-scheme: dark)').matches
+							: cached.theme !== 'light';
+					// `!= null` keeps a configured 0 (no blur / no dim) instead of
+					// falling back to the default on every boot.
+					var opacity = cached.uiOpacity != null ? Number(cached.uiOpacity) : 94;
+					var blur = cached.glassBlur != null ? Number(cached.glassBlur) : 16;
+					var dim = cached.backgroundDim != null ? Number(cached.backgroundDim) : 35;
+					var playerbar = cached.nowPlayingOpacity != null ? Number(cached.nowPlayingOpacity) : 88;
+					var glassOn = blur > 0 && (opacity < 99.5 || playerbar < 99.5);
+					root.dataset.theme = dark ? 'dark' : 'light';
+					root.style.colorScheme = dark ? 'dark' : 'light';
+					root.style.setProperty('--hitori-opacity', opacity / 100);
+					root.style.setProperty('--hitori-glass-blur', blur + 'px');
+					root.style.setProperty('--hitori-bg-dim', dim / 100);
+					root.style.setProperty('--hitori-playerbar-opacity', playerbar / 100);
+					root.dataset.glass = glassOn ? 'on' : 'off';
+					root.dataset.wallpaper = cached.backgroundUrl ? 'on' : 'off';
+					if (cached.sidebarWidth) root.style.setProperty('--sidebar-width', cached.sidebarWidth + 'px');
+					if (cached.accentColor) root.style.setProperty('--accent', cached.accentColor);
+					if (cached.backgroundUrl)
+						root.style.setProperty(
+							'--hitori-wallpaper',
+							'url("' + String(cached.backgroundUrl).replaceAll('"', '%22') + '")'
+						);
+					if (cached.siteName) document.title = cached.siteName;
+				}
+			} catch (e) {
+				/* ignore a corrupt cache */
+			}
+		</script>
+		<link href="/_app/immutable/entry/start.C3XAps1C.js" rel="modulepreload">
+		<link href="/_app/immutable/chunks/adel8zk3.js" rel="modulepreload">
+		<link href="/_app/immutable/chunks/n54lVHj6.js" rel="modulepreload">
+		<link href="/_app/immutable/chunks/DJraeHyF.js" rel="modulepreload">
+		<link href="/_app/immutable/entry/app.Syh6Yno1.js" rel="modulepreload">
+		<link href="/_app/immutable/chunks/PPVm8Dsz.js" rel="modulepreload">
+		<link href="/_app/immutable/chunks/6YR2Wd9f.js" rel="modulepreload">
+		<link href="/_app/immutable/chunks/cSavCgEb.js" rel="modulepreload">
+		<link href="/_app/immutable/chunks/CogDQR8W.js" rel="modulepreload">
+		<link href="/_app/immutable/chunks/e8h_nMhp.js" rel="modulepreload">
+		<link href="/_app/immutable/nodes/0.ChpIc29R.js" rel="modulepreload">
+		<link href="/_app/immutable/chunks/uCyhDeCy.js" rel="modulepreload">
+		<link href="/_app/immutable/chunks/8m-m7VMh.js" rel="modulepreload">
+		<link href="/_app/immutable/chunks/DtDEvnDo.js" rel="modulepreload">
+		<link href="/_app/immutable/chunks/owHp0W93.js" rel="modulepreload">
+		<link href="/_app/immutable/chunks/aLTc452J.js" rel="modulepreload">
+		<link href="/_app/immutable/chunks/C3ap1OS-.js" rel="modulepreload">
+		<link href="/_app/immutable/chunks/57c5UUB4.js" rel="modulepreload">
+		<link href="/_app/immutable/chunks/DMGZjh2T.js" rel="modulepreload">
+		<link href="/_app/immutable/chunks/DXgGmree.js" rel="modulepreload">
+		<link href="/_app/immutable/chunks/CkFhEcVx.js" rel="modulepreload">
+		<link href="/_app/immutable/chunks/Do41SqfS.js" rel="modulepreload">
+		<link href="/_app/immutable/chunks/CLCLYyy3.js" rel="modulepreload">
+		<link href="/_app/immutable/chunks/Dtea3tHo.js" rel="modulepreload">
+		<link href="/_app/immutable/chunks/DrP2wpRT.js" rel="modulepreload">
+		<link href="/_app/immutable/chunks/DliOX1yP.js" rel="modulepreload">
+		<link href="/_app/immutable/chunks/DEBiC8Po.js" rel="modulepreload">
+		<link href="/_app/immutable/chunks/BOZeyZ5Q.js" rel="modulepreload">
+		<link href="/_app/immutable/chunks/9aR9cyZT.js" rel="modulepreload">
+		<link href="/_app/immutable/chunks/FDyWrAz_.js" rel="modulepreload">
+		<link href="/_app/immutable/chunks/BoCFjeI3.js" rel="modulepreload">
+		<link href="/_app/immutable/chunks/nV6hiKpU.js" rel="modulepreload">
+		<link href="/_app/immutable/chunks/Iq3btoVW.js" rel="modulepreload">
+		<link href="/_app/immutable/chunks/C0qD-q-M.js" rel="modulepreload">
+		<link href="/_app/immutable/chunks/DnYMZVZ7.js" rel="modulepreload">
+		<link href="/_app/immutable/chunks/DP0ZVvIu.js" rel="modulepreload">
+		<link href="/_app/immutable/chunks/BiuRIw1g.js" rel="modulepreload">
+		<link href="/_app/immutable/chunks/DnWokBPz.js" rel="modulepreload">
+		<link href="/_app/immutable/chunks/BLKkGkuQ.js" rel="modulepreload">
+		<link href="/_app/immutable/chunks/BIAria_8.js" rel="modulepreload">
+		<link href="/_app/immutable/chunks/CystVImV.js" rel="modulepreload">
+		<link href="/_app/immutable/chunks/D56JXeKF.js" rel="modulepreload">
+		<link href="/_app/immutable/chunks/ABdcqjDV.js" rel="modulepreload">
+		<link href="/_app/immutable/chunks/Dnag7MwV.js" rel="modulepreload">
+		<link href="/_app/immutable/chunks/C_9jBDdv.js" rel="modulepreload">
+		<link href="/_app/immutable/chunks/CNnvBOsK.js" rel="modulepreload">
+		
+		<link href="/_app/immutable/assets/PlaylistContextMenu.DEkfcoj1.css" rel="stylesheet">
+		<link href="/_app/immutable/assets/0.Dvg-GdAJ.css" rel="stylesheet">
+	</head>
+	<body data-sveltekit-preload-data="hover">
+		<div style="display: contents">
+			<script>
+				{
+					__sveltekit_1maq6ij = {
+						base: ""
+					};
+
+					const element = document.currentScript.parentElement;
+
+					Promise.all([
+						import("/_app/immutable/entry/start.C3XAps1C.js"),
+						import("/_app/immutable/entry/app.Syh6Yno1.js")
+					]).then(([kit, app]) => {
+						kit.start(app, element);
+					});
+				}
+			</script>
+		</div>
+	</body>
+</html>

@@ -1,0 +1,29 @@
+name: Hitori
+version: "0.1.4"
+slug: hitori
+description: Self-hosted music player with SMB/local library, Internet Radio, Chromecast, lyrics, and Discover downloads
+arch:
+  - amd64
+  - aarch64
+startup: application
+boot: auto
+init: false
+host_network: true
+webui: "http://[HOST]:[PORT:8100]"
+map:
+  - type: media
+    read_only: false
+  - type: share
+    read_only: false
+options:
+  port: 8100
+  library_path: /media/music
+  public_url: ""
+  cast_hosts: ""
+  log_level: info
+schema:
+  port: port
+  library_path: str
+  public_url: str?
+  cast_hosts: str?
+  log_level: list(error|warn|info|debug)

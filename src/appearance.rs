@@ -1,0 +1,288 @@
+use crate::{
+    db::{get_setting, set_setting},
+    error::{ApiError, ApiResult},
+    state::AppState,
+};
+use axum::{
+    body::Bytes,
+    extract::{FromRequest, Multipart, Path, Request, State},
+    http::{header, HeaderValue, StatusCode},
+    response::{IntoResponse, Response},
+    Json,
+};
+use serde_json::{json, Map, Value};
+
+pub const MAX_UPLOAD: usize = 10 * 1024 * 1024;
+pub const UPLOAD_KINDS: &[&str] = &["background", "banner", "logo", "favicon", "playlist", "radio"];
+const URL_KEYS: &[&str] = &["backgroundUrl", "bannerUrl", "logoUrl", "faviconUrl"];
+
+/// Detect image type from magic bytes (png, jpg, gif, webp, ico).
+pub fn image_ext(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("png")
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        Some("jpg")
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        Some("gif")
+    } else if bytes.len() >= 12 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP" {
+        Some("webp")
+    } else if bytes.starts_with(&[0, 0, 1, 0]) {
+        Some("ico")
+    } else {
+        None
+    }
+}
+
+pub fn mime_for_image(ext: &str) -> &'static str {
+    match ext {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "ico" => "image/x-icon",
+        _ => "application/octet-stream",
+    }
+}
+
+pub fn default_appearance() -> Map<String, Value> {
+    let v = json!({
+        "siteName": "Hitori",
+        "tagline": "",
+        "theme": "dark",
+        "accentColor": "#b6a0ff",
+        "uiOpacity": 94,
+        "glassBlur": 16,
+        "backgroundDim": 35,
+        "nowPlayingOpacity": 88,
+        "sidebarSide": "left",
+        "sidebarCollapsed": false,
+        "sidebarWidth": 220,
+        "defaultView": "grid",
+        "backgroundUrl": "",
+        "bannerUrl": "",
+        "logoUrl": "",
+        "faviconUrl": "",
+        "publicBaseUrl": "",
+    });
+    v.as_object().unwrap().clone()
+}
+
+pub fn load_appearance(conn: &rusqlite::Connection) -> Map<String, Value> {
+    let mut out = default_appearance();
+    if let Some(Value::Object(saved)) = get_setting(conn, "appearance").and_then(|s| serde_json::from_str(&s).ok()) {
+        for (k, v) in saved {
+            if out.contains_key(&k) {
+                out.insert(k, v);
+            }
+        }
+    }
+    out
+}
+
+fn valid_url_value(v: &str) -> bool {
+    v.is_empty()
+        || (v.starts_with("/uploads/") && !v.contains(".."))
+        || v.starts_with("http://")
+        || v.starts_with("https://")
+}
+
+/// Validate a patch and merge into `current`. Unknown keys are rejected.
+pub fn merge_appearance(current: &mut Map<String, Value>, patch: &Map<String, Value>) -> ApiResult<()> {
+    let defaults = default_appearance();
+    for (k, v) in patch {
+        let Some(def) = defaults.get(k) else {
+            return Err(ApiError::bad_request(format!("Unknown appearance field: {k}")));
+        };
+        match (def, v) {
+            (Value::String(_), Value::String(s)) => {
+                if s.chars().count() > 500 || s.chars().any(char::is_control) {
+                    return Err(ApiError::bad_request(format!("{k} is too long or has control characters")));
+                }
+                if (URL_KEYS.contains(&k.as_str())) && !valid_url_value(s) {
+                    return Err(ApiError::bad_request(format!("{k} must be empty, /uploads/..., or http(s)://")));
+                }
+                if k == "publicBaseUrl" && !s.is_empty() && !(s.starts_with("http://") || s.starts_with("https://")) {
+                    return Err(ApiError::bad_request("publicBaseUrl must start with http:// or https://"));
+                }
+                let s = if k == "publicBaseUrl" { s.trim_end_matches('/').to_string() } else { s.clone() };
+                let allowed: Option<&[&str]> = match k.as_str() {
+                    "theme" => Some(&["dark", "light", "system"]),
+                    "sidebarSide" => Some(&["left", "right"]),
+                    "defaultView" => Some(&["grid", "list"]),
+                    _ => None,
+                };
+                if let Some(a) = allowed {
+                    if !a.contains(&s.as_str()) {
+                        return Err(ApiError::bad_request(format!("{k} must be one of: {}", a.join(", "))));
+                    }
+                }
+                current.insert(k.clone(), Value::String(s));
+            }
+            (Value::Bool(_), Value::Bool(_)) => {
+                current.insert(k.clone(), v.clone());
+            }
+            (Value::Number(_), Value::Number(n)) => {
+                let (lo, hi) = match k.as_str() {
+                    "uiOpacity" | "nowPlayingOpacity" => (40.0, 100.0),
+                    "glassBlur" => (0.0, 40.0),
+                    "backgroundDim" => (0.0, 85.0),
+                    "sidebarWidth" => (180.0, 340.0),
+                    _ => (0.0, 100.0),
+                };
+                let f = n.as_f64().unwrap_or(f64::NAN);
+                if !f.is_finite() || f < lo || f > hi {
+                    return Err(ApiError::bad_request(format!("{k} must be a number between {lo} and {hi}")));
+                }
+                current.insert(k.clone(), v.clone());
+            }
+            _ => return Err(ApiError::bad_request(format!("{k} has the wrong type"))),
+        }
+    }
+    Ok(())
+}
+
+fn save(conn: &rusqlite::Connection, a: &Map<String, Value>) -> ApiResult<()> {
+    set_setting(conn, "appearance", &Value::Object(a.clone()).to_string())?;
+    Ok(())
+}
+
+pub async fn get_appearance(State(app): State<AppState>) -> Json<Value> {
+    let conn = app.db.lock().unwrap();
+    Json(Value::Object(load_appearance(&conn)))
+}
+
+pub async fn put_appearance(State(app): State<AppState>, Json(body): Json<Value>) -> ApiResult<Json<Value>> {
+    let patch = body.as_object().ok_or_else(|| ApiError::bad_request("Expected a JSON object"))?;
+    let conn = app.db.lock().unwrap();
+    let mut cur = load_appearance(&conn);
+    merge_appearance(&mut cur, patch)?;
+    save(&conn, &cur)?;
+    Ok(Json(Value::Object(cur)))
+}
+
+pub async fn reset_appearance(State(app): State<AppState>) -> ApiResult<Json<Value>> {
+    let conn = app.db.lock().unwrap();
+    let d = default_appearance();
+    save(&conn, &d)?;
+    Ok(Json(Value::Object(d)))
+}
+
+pub async fn export_appearance(State(app): State<AppState>) -> Response {
+    let conn = app.db.lock().unwrap();
+    let body = json!({ "hitori": "appearance", "version": 1, "appearance": load_appearance(&conn) });
+    let mut resp = Json(body).into_response();
+    resp.headers_mut().insert(
+        header::CONTENT_DISPOSITION,
+        HeaderValue::from_static("attachment; filename=\"hitori-appearance.json\""),
+    );
+    resp
+}
+
+pub async fn import_appearance(State(app): State<AppState>, Json(body): Json<Value>) -> ApiResult<Json<Value>> {
+    let obj = body
+        .get("appearance")
+        .and_then(|a| a.as_object())
+        .or_else(|| body.as_object())
+        .ok_or_else(|| ApiError::bad_request("Expected an appearance export object"))?;
+    let conn = app.db.lock().unwrap();
+    let mut next = default_appearance();
+    merge_appearance(&mut next, obj)?;
+    save(&conn, &next)?;
+    Ok(Json(Value::Object(next)))
+}
+
+/// Validate and persist an uploaded image; returns (file name, size).
+pub fn save_upload(dir: &std::path::Path, bytes: &[u8]) -> ApiResult<(String, usize)> {
+    if bytes.is_empty() {
+        return Err(ApiError::bad_request("Empty upload"));
+    }
+    if bytes.len() > MAX_UPLOAD {
+        return Err(ApiError::new(StatusCode::PAYLOAD_TOO_LARGE, "Image must be 10 MiB or smaller"));
+    }
+    let ext = image_ext(bytes).ok_or_else(|| {
+        ApiError::new(StatusCode::UNSUPPORTED_MEDIA_TYPE, "Upload a PNG, JPEG, WebP, GIF or ICO image")
+    })?;
+    std::fs::create_dir_all(dir)?;
+    let name = format!("{}.{ext}", uuid::Uuid::new_v4());
+    std::fs::write(dir.join(&name), bytes)?;
+    Ok((name, bytes.len()))
+}
+
+pub async fn upload(
+    State(app): State<AppState>,
+    Path(kind): Path<String>,
+    req: Request,
+) -> ApiResult<(StatusCode, Json<Value>)> {
+    if !UPLOAD_KINDS.contains(&kind.as_str()) {
+        return Err(ApiError::bad_request("Unknown upload kind (background|banner|logo|favicon|playlist|radio)"));
+    }
+    let is_multipart = req
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v.to_ascii_lowercase().starts_with("multipart/form-data"))
+        .unwrap_or(false);
+    let bytes: Bytes = if is_multipart {
+        let mut mp = Multipart::from_request(req, &())
+            .await
+            .map_err(|e| ApiError::bad_request(e.body_text()))?;
+        let mut found = None;
+        while let Some(field) = mp.next_field().await.map_err(|e| ApiError::bad_request(e.body_text()))? {
+            if field.file_name().is_some() || field.name() == Some("file") {
+                found = Some(field.bytes().await.map_err(|e| ApiError::bad_request(e.body_text()))?);
+                break;
+            }
+        }
+        found.ok_or_else(|| ApiError::bad_request("Multipart body has no file field"))?
+    } else {
+        Bytes::from_request(req, &())
+            .await
+            .map_err(|e| ApiError::new(StatusCode::PAYLOAD_TOO_LARGE, e.body_text()))?
+    };
+    let (name, size) = save_upload(&app.cfg.uploads_dir(), &bytes)?;
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({ "kind": kind, "name": name, "url": format!("/uploads/{name}"), "size": size })),
+    ))
+}
+
+fn valid_upload_name(name: &str) -> bool {
+    let Some((id, ext)) = name.rsplit_once('.') else { return false };
+    uuid::Uuid::parse_str(id).is_ok() && ["png", "jpg", "gif", "webp", "ico"].contains(&ext)
+}
+
+pub async fn serve_upload(State(app): State<AppState>, Path(name): Path<String>) -> ApiResult<Response> {
+    if !valid_upload_name(&name) {
+        return Err(ApiError::not_found("Upload not found"));
+    }
+    let bytes = tokio::fs::read(app.cfg.uploads_dir().join(&name)).await?;
+    let ext = name.rsplit('.').next().unwrap_or("");
+    Ok((
+        [
+            (header::CONTENT_TYPE, mime_for_image(ext)),
+            (header::CACHE_CONTROL, "public, max-age=31536000, immutable"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        ],
+        bytes,
+    )
+        .into_response())
+}
+
+pub async fn serve_artwork(State(app): State<AppState>, Path(name): Path<String>) -> ApiResult<Response> {
+    let Some((sha, ext)) = name.rsplit_once('.') else {
+        return Err(ApiError::not_found("Artwork not found"));
+    };
+    if sha.len() != 64 || !sha.chars().all(|c| c.is_ascii_hexdigit()) || !["png", "jpg", "gif", "webp"].contains(&ext) {
+        return Err(ApiError::not_found("Artwork not found"));
+    }
+    let bytes = tokio::fs::read(app.cfg.artwork_dir().join(&name)).await?;
+    Ok((
+        [
+            (header::CONTENT_TYPE, mime_for_image(ext)),
+            (header::CACHE_CONTROL, "public, max-age=31536000, immutable"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        ],
+        bytes,
+    )
+        .into_response())
+}

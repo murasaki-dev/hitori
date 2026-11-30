@@ -1,0 +1,1495 @@
+<script lang="ts">
+	import { onMount } from 'svelte';
+	import {
+		Cast,
+		ChevronDown,
+		GripVertical,
+		ListMusic,
+		ListPlus,
+		Menu,
+		Monitor,
+		Music2,
+		Pause,
+		Pencil,
+		Play,
+		Power,
+		Radio,
+		RefreshCw,
+		Repeat,
+		Repeat1,
+		Save,
+		Shuffle,
+		SkipBack,
+		SkipForward,
+		Smartphone,
+		Square,
+		Volume2,
+		VolumeX,
+		X
+	} from 'lucide-svelte';
+	import { api, type CastDiscover, type CastReceiver, type Device } from '$lib/stores/api';
+	import { player } from '$lib/stores/player.svelte';
+	import { radioStore } from '$lib/stores/radio.svelte';
+	import { appearanceStore } from '$lib/stores/appearance.svelte';
+	import { libraryStore } from '$lib/stores/library.svelte';
+	import { ui } from '$lib/stores/ui.svelte';
+	import { toast } from '$lib/stores/toast.svelte';
+	import { formatBitrate, formatSampleRate, formatTime } from '$lib/format';
+	import Cover from './Cover.svelte';
+	import Modal from './Modal.svelte';
+	import AddToPlaylistModal from './AddToPlaylistModal.svelte';
+
+	let showRemaining = $state(false);
+	let deviceOpen = $state(false);
+	let devices = $state<Device[]>([]);
+	let cast = $state<CastDiscover | null>(null);
+	let devicesLoading = $state(false);
+	let castLoading = $state(false);
+	let castError = $state('');
+	let pairingId = $state<string | null>(null);
+	let disconnectingCast = $state(false);
+	let lightbox = $state(false);
+	let addOpen = $state(false);
+	let lyricsEdit = $state(false);
+	let lyricsDraft = $state('');
+	let savingLyrics = $state(false);
+	let savingQueue = $state(false);
+	let dragIndex = $state<number | null>(null);
+	let dragOver = $state<number | null>(null);
+	let manualPaused = $state(false);
+	let manualTimer: ReturnType<typeof setTimeout> | null = null;
+	let lyricsList = $state<HTMLDivElement | null>(null);
+	let castTrigger = $state<HTMLButtonElement | null>(null);
+	let popoverEl = $state<HTMLDivElement | null>(null);
+	let disconnectBtn = $state<HTMLButtonElement | null>(null);
+
+	let titleBox = $state<HTMLDivElement | null>(null);
+	let titleSpan = $state<HTMLSpanElement | null>(null);
+	let marquee = $state(false);
+	let shift = $state(0);
+	let marqueeDuration = $state(16);
+
+	const displayTrack = $derived(player.current ?? player.lastTrack);
+	const logo = $derived(appearanceStore.value.logoUrl || '/logo.svg');
+	const seekMax = $derived(Math.max(player.duration, player.current?.durationSecs ?? 0, 1));
+	const castInfo = $derived(player.remote?.kind === 'cast' ? player.castNowPlaying : null);
+	const npTitle = $derived(castInfo?.title || player.current?.title || '');
+	const npArtist = $derived(castInfo?.artist || player.current?.artist || '');
+	const npAlbum = $derived(castInfo?.album || player.current?.album || '');
+	const npArtwork = $derived(castInfo?.image || player.current?.artworkUrl || null);
+	const radioActive = $derived(radioStore.active && radioStore.current !== null);
+	const castTargetName = $derived(player.remote?.kind === 'cast' ? player.remote.name : '');
+	const barArtwork = $derived(
+		radioActive ? radioStore.artworkUrl : (displayTrack?.artworkUrl ?? null)
+	);
+	const barVolume = $derived(
+		radioActive ? radioStore.volume : player.muted ? 0 : player.volume
+	);
+	const detectedReceivers = $derived(
+		(cast?.receivers ?? []).filter(
+			(receiver) => receiver.id && !(cast?.paired ?? []).some((paired) => paired.id === receiver.id)
+		)
+	);
+	/** Paired receivers other than the active cast target (kept in the top card). */
+	const switchableReceivers = $derived(
+		(cast?.paired ?? []).filter(
+			(receiver) => !(player.remote?.kind === 'cast' && player.remote.id === receiver.id)
+		)
+	);
+
+	const activeLine = $derived.by(() => {
+		const lines = player.lyricsLines;
+		let active = -1;
+		for (let i = 0; i < lines.length; i++) {
+			if (lines[i].time <= player.time + 0.2) active = i;
+			else break;
+		}
+		return active;
+	});
+
+	const formatBadge = $derived.by(() => {
+		const track = player.current;
+		if (!track) return '';
+		const parts = [track.format.toUpperCase()];
+		const rate = formatSampleRate(track.sampleRate);
+		const bitrate = formatBitrate(track.bitrate);
+		if (rate) parts.push(rate);
+		if (bitrate) parts.push(bitrate);
+		return parts.join(' · ');
+	});
+
+	$effect(() => {
+		void player.current?.title;
+		void player.castNowPlaying?.title;
+		void player.expanded;
+		const frame = requestAnimationFrame(measureTitle);
+		return () => cancelAnimationFrame(frame);
+	});
+
+	$effect(() => {
+		const box = titleBox;
+		if (!box) return;
+		const observer = new ResizeObserver(() => measureTitle());
+		observer.observe(box);
+		return () => observer.disconnect();
+	});
+
+	$effect(() => {
+		const active = activeLine;
+		const list = lyricsList;
+		if (active < 0 || !list || manualPaused) return;
+		const line = list.querySelector<HTMLElement>(`[data-line="${active}"]`);
+		if (!line) return;
+		const reduced =
+			typeof window !== 'undefined' && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+		list.scrollTo({
+			top: Math.max(0, line.offsetTop - list.clientHeight / 2 + line.clientHeight / 2),
+			behavior: reduced ? 'auto' : 'smooth'
+		});
+	});
+
+	let localPlayingBefore = false;
+
+	$effect(() => {
+		const playing = player.playing;
+		if (playing && !localPlayingBefore && (radioStore.active || radioStore.playing)) {
+			radioStore.stop();
+		}
+		localPlayingBefore = playing;
+	});
+
+	// Escape closes the device popover and returns focus to the Cast trigger.
+	$effect(() => {
+		if (!deviceOpen) return;
+		const onKeydown = (event: KeyboardEvent) => {
+			if (event.key !== 'Escape') return;
+			event.preventDefault();
+			closeDevicePicker();
+		};
+		window.addEventListener('keydown', onKeydown);
+		return () => window.removeEventListener('keydown', onKeydown);
+	});
+
+	// Focus the Disconnect action when casting, otherwise the first actionable row.
+	$effect(() => {
+		if (!deviceOpen) return;
+		const target =
+			player.remote?.kind === 'cast'
+				? disconnectBtn
+				: popoverEl?.querySelector<HTMLElement>('button:not([disabled]), a[href]');
+		target?.focus();
+	});
+
+	onMount(() => {
+		const onResize = () => measureTitle();
+		window.addEventListener('resize', onResize);
+		return () => {
+			window.removeEventListener('resize', onResize);
+			if (manualTimer) clearTimeout(manualTimer);
+		};
+	});
+
+	function measureTitle() {
+		if (!titleBox || !titleSpan) return;
+		const overflow = titleSpan.scrollWidth > titleBox.clientWidth + 2;
+		marquee = overflow;
+		shift = overflow ? Math.min(0, titleBox.clientWidth - titleSpan.scrollWidth) : 0;
+		marqueeDuration = Math.max(11, Math.min(24, Math.abs(shift) / 22 + 8));
+	}
+
+	function toggleDevicePicker() {
+		deviceOpen = !deviceOpen;
+		if (deviceOpen) {
+			void scanCast();
+			if (!radioActive) void loadDevices();
+		}
+	}
+
+	function closeDevicePicker() {
+		deviceOpen = false;
+		castTrigger?.focus();
+	}
+
+	async function loadDevices() {
+		if (devicesLoading) return;
+		devicesLoading = true;
+		try {
+			devices = (await api.devices()).devices;
+		} catch {
+			devices = [];
+		} finally {
+			devicesLoading = false;
+		}
+	}
+
+	async function scanCast() {
+		if (castLoading) return;
+		castLoading = true;
+		castError = '';
+		try {
+			cast = await api.discoverCast();
+			if (!cast.available) castError = cast.error || 'Chromecast bridge unavailable.';
+		} catch (error) {
+			castError = error instanceof Error ? error.message : 'Chromecast discovery failed.';
+		} finally {
+			castLoading = false;
+		}
+	}
+
+	async function chooseRemote(target: { kind: 'cast' | 'device'; id: string; name: string } | null) {
+		// Single cast exit path: never bypass the receiver shutdown via setRemote(null).
+		if (target === null && player.remote?.kind === 'cast') {
+			await disconnectCast();
+			return;
+		}
+		closeDevicePicker();
+		try {
+			await player.setRemote(target);
+		} catch (error) {
+			toast.error(error instanceof Error ? error.message : 'Could not switch playback target');
+		}
+	}
+
+	async function pairAndPlay(receiver: CastReceiver) {
+		if (!receiver.id || pairingId !== null) return;
+		const selectOutput = !radioActive;
+		pairingId = receiver.id;
+		try {
+			const paired = await api.pairCast(receiver.id);
+			if (cast) cast = { ...cast, paired: paired.paired };
+			if (selectOutput && !radioActive) await chooseRemote({ kind: 'cast', id: paired.id, name: paired.name });
+			toast.success(`Paired ${paired.name}`);
+		} catch (error) {
+			toast.error(error instanceof Error ? error.message : 'Could not pair this receiver');
+		} finally {
+			pairingId = null;
+		}
+	}
+
+	async function disconnectCast() {
+		if (disconnectingCast) return;
+		disconnectingCast = true;
+		try {
+			await player.disconnectCast();
+		} finally {
+			disconnectingCast = false;
+			if (player.remote === null) closeDevicePicker();
+		}
+	}
+
+	function pauseAutoScroll() {
+		manualPaused = true;
+		if (manualTimer) clearTimeout(manualTimer);
+		manualTimer = setTimeout(() => {
+			manualPaused = false;
+		}, 4000);
+	}
+
+	function resyncLyrics() {
+		manualPaused = false;
+		if (manualTimer) clearTimeout(manualTimer);
+		const list = lyricsList;
+		const line = list?.querySelector<HTMLElement>(`[data-line="${activeLine}"]`);
+		if (list && line) {
+			list.scrollTo({
+				top: Math.max(0, line.offsetTop - list.clientHeight / 2 + line.clientHeight / 2),
+				behavior: 'smooth'
+			});
+		}
+	}
+
+	function openLyricsEdit() {
+		lyricsDraft = player.lyrics?.synced || player.lyrics?.plain || '';
+		lyricsEdit = true;
+	}
+
+	async function saveLyrics() {
+		savingLyrics = true;
+		const ok = await player.saveLyrics(lyricsDraft);
+		savingLyrics = false;
+		if (ok) lyricsEdit = false;
+	}
+
+	async function saveQueueAsPlaylist() {
+		if (!player.queue.length) return;
+		savingQueue = true;
+		try {
+			const name = `Up Next · ${new Date().toLocaleDateString(undefined, {
+				month: 'short',
+				day: 'numeric'
+			})}`;
+			const created = await api.createPlaylist({
+				name,
+				trackIds: player.queue.map((track) => track.id)
+			});
+			toast.success(`Saved “${created.name}”`);
+			await libraryStore.refreshPlaylists();
+		} catch (error) {
+			toast.error(error instanceof Error ? error.message : 'Could not save the queue');
+		} finally {
+			savingQueue = false;
+		}
+	}
+
+	function dropQueue(index: number) {
+		if (dragIndex === null || dragIndex === index) {
+			dragIndex = null;
+			dragOver = null;
+			return;
+		}
+		player.moveQueue(dragIndex, index);
+		dragIndex = null;
+		dragOver = null;
+	}
+
+	function seekTo(value: number) {
+		player.seek(value);
+	}
+
+	function toggleExpanded(tab?: 'lyrics' | 'queue') {
+		if (tab) {
+			player.sheetTab = tab;
+			player.expanded = true;
+			return;
+		}
+		player.expanded = !player.expanded;
+	}
+
+	function setBarVolume(value: number) {
+		if (radioActive) radioStore.setVolume(value);
+		else player.setVolume(value);
+	}
+
+	function toggleBarMute() {
+		if (radioActive) radioStore.toggleMute();
+		else player.toggleMute();
+	}
+</script>
+
+<div
+	class="playerbar"
+	class:expanded={player.expanded}
+	class:idle={!player.current && !radioActive}
+	class:radio={radioActive}
+	class:casting={!radioActive && player.remote !== null}
+>
+	<p class="sr-only" aria-live="polite">
+		{#if radioActive}
+			{`Live radio: ${radioStore.current?.name ?? ''}${radioStore.nowPlaying ? ` — ${radioStore.nowPlaying}` : ''}`}
+		{:else if player.current}
+			{`Now playing ${player.current.title} by ${player.current.artist}`}
+		{/if}
+	</p>
+	<div
+		class="playerbarbackdrop"
+		style:background-image={barArtwork
+			? `url("${barArtwork.replaceAll('"', '%22')}")`
+			: 'none'}
+	></div>
+
+	<div class="playerbarline">
+		<button
+			class="iconbtn mobilemenu"
+			type="button"
+			aria-label="Open navigation"
+			onclick={() => ui.openDrawer()}
+		>
+			<Menu size={18} />
+		</button>
+
+		{#if radioActive}
+			<button
+				class="playerbarcover radiobarcover"
+				type="button"
+				onclick={() => toggleExpanded()}
+				aria-label="Toggle radio details"
+				title="Open radio details"
+			>
+				{#if radioStore.artworkUrl}
+					<Cover src={radioStore.artworkUrl} alt="" cls="coverfill" loading="eager" />
+				{:else}
+					<Radio size={15} aria-hidden="true" />
+				{/if}
+			</button>
+		{:else if player.current}
+			<button
+				class="playerbarcover"
+				type="button"
+				onclick={() => toggleExpanded()}
+				aria-label="Toggle now playing details"
+				title="Open now playing"
+			>
+				<Cover src={player.current.artworkUrl} alt="" cls="coverfill" loading="eager" />
+			</button>
+		{/if}
+
+		<div class="playeridentity">
+			{#if radioActive}
+				<div class="radioidentity">
+					<button
+						class="playeridentitytext"
+						type="button"
+						onclick={() => toggleExpanded()}
+						aria-label="Toggle radio details"
+						style="min-width:0"
+					>
+						<div class="titleoverflow" title={radioStore.current?.name ?? 'Radio'}>
+							<span>{radioStore.current?.name ?? 'Radio'}</span>
+						</div>
+						<small aria-live="polite" title={radioStore.nowPlaying || 'Live radio'}>
+							{radioStore.nowPlaying || 'Live radio'}
+						</small>
+					</button>
+					<span class="radiolive" title="Live radio">LIVE</span>
+				</div>
+			{:else if player.current}
+				<button
+					class="playeridentitytext"
+					type="button"
+					onclick={() => toggleExpanded()}
+					oncontextmenu={(event) => player.current && ui.openTrackMenu(player.current, event)}
+					aria-label="Toggle now playing details"
+					style="min-width:0"
+				>
+					<div class="titleoverflow" bind:this={titleBox} title={player.current.title}>
+						<span
+							bind:this={titleSpan}
+							class:marquee
+							style="--marquee-shift:{shift}px;--marquee-duration:{marqueeDuration}s"
+						>
+							{player.current.title}
+						</span>
+					</div>
+					<small title={`${player.current.artist} · ${player.current.album}`}>
+						{player.current.artist} · {player.current.album}
+					</small>
+				</button>
+			{:else if displayTrack}
+				<div class="playeridentitytext">
+					<div class="titleoverflow">
+						<span>{displayTrack.title}</span>
+					</div>
+					<small>{displayTrack.artist} · last played</small>
+				</div>
+			{:else}
+				<div class="playeridentitytext">
+					<div class="titleoverflow"><span>Nothing playing</span></div>
+					<small>Pick something from your library</small>
+				</div>
+			{/if}
+		</div>
+
+		{#if radioActive}
+			<div class="playerbartransport" aria-label="Radio playback controls">
+				<button
+					class="playbtn"
+					type="button"
+					onclick={() => radioStore.toggle()}
+					aria-label={radioStore.playing ? 'Pause radio' : 'Play radio'}
+					title={radioStore.playing ? 'Pause radio (Space)' : 'Play radio (Space)'}
+				>
+					{#if radioStore.playing}<Pause size={16} />{:else}<Play size={16} />{/if}
+				</button>
+				<button
+					class="iconbtn"
+					type="button"
+					onclick={() => radioStore.stop()}
+					aria-label="Stop radio"
+					title="Stop radio"
+				>
+					<Square size={14} />
+				</button>
+			</div>
+
+			<div class="radiolivehint" aria-hidden="true">
+				<Radio size={12} />
+				<span>Live stream · can’t be seeked</span>
+			</div>
+		{:else if player.current}
+			<div class="playerbartransport" aria-label="Playback controls">
+				<button
+					class="iconbtn hasdot"
+					class:active={player.shuffle}
+					type="button"
+					onclick={() => player.toggleShuffle()}
+					aria-label="Shuffle"
+					aria-pressed={player.shuffle}
+					title="Shuffle"
+				>
+					<Shuffle size={15} />
+				</button>
+				<button class="iconbtn" type="button" onclick={() => player.previous()} aria-label="Previous track" title="Previous">
+					<SkipBack size={16} />
+				</button>
+				<button
+					class="playbtn"
+					type="button"
+					onclick={() => player.toggle()}
+					aria-label={player.playing ? 'Pause' : 'Play'}
+					title={player.playing ? 'Pause (Space)' : 'Play (Space)'}
+				>
+					{#if player.playing}<Pause size={16} />{:else}<Play size={16} />{/if}
+				</button>
+				<button class="iconbtn" type="button" onclick={() => player.next()} aria-label="Next track" title="Next">
+					<SkipForward size={16} />
+				</button>
+				<button
+					class="iconbtn hasdot"
+					class:active={player.repeat !== 'off'}
+					type="button"
+					onclick={() => player.toggleRepeat()}
+					aria-label={`Repeat ${player.repeat}`}
+					title={`Repeat: ${player.repeat}`}
+				>
+					{#if player.repeat === 'one'}<Repeat1 size={15} />{:else}<Repeat size={15} />{/if}
+				</button>
+			</div>
+
+			<div class="playerbarseekwrap">
+				<span class="playerclock tabular">{formatTime(player.time)}</span>
+				<input
+					class="playerbarseek"
+					type="range"
+					min="0"
+					max={seekMax}
+					step="0.1"
+					value={player.time}
+					style="--fill:{player.progress}%"
+					oninput={(event) => seekTo(Number(event.currentTarget.value))}
+					aria-label="Seek"
+				/>
+				<button
+					class="playerclock end tabular"
+					type="button"
+					onclick={() => (showRemaining = !showRemaining)}
+					title="Toggle remaining time"
+					aria-label={showRemaining ? 'Show total duration' : 'Show remaining time'}
+				>
+					{showRemaining ? `-${formatTime(seekMax - player.time)}` : formatTime(seekMax)}
+				</button>
+			</div>
+		{:else}
+			<div class="playerbaridleactions">
+				<button class="tonal" type="button" onclick={() => player.resume()}>
+					<Play size={14} /> {player.lastTrack ? 'Resume' : 'Resume'}
+				</button>
+				<button class="filled" type="button" onclick={() => player.playRandom()}>
+					<Shuffle size={14} /> Shuffle library
+				</button>
+			</div>
+		{/if}
+
+		<div class="playerbarutility">
+			{#if radioActive || player.current}
+				<div class="volume-group">
+					<button
+						class="iconbtn"
+						type="button"
+						onclick={toggleBarMute}
+						aria-label={radioActive
+							? barVolume === 0
+								? 'Unmute radio'
+								: 'Mute radio'
+							: player.muted
+								? 'Unmute'
+								: 'Mute'}
+						title={radioActive ? 'Mute radio (M)' : 'Mute (M)'}
+					>
+						{#if barVolume === 0}<VolumeX size={16} />{:else}<Volume2 size={16} />{/if}
+					</button>
+					<input
+						class="playerbarvolume"
+						type="range"
+						min="0"
+						max="1"
+						step="0.01"
+						value={barVolume}
+						style="--fill:{barVolume * 100}%"
+						oninput={(event) => setBarVolume(Number(event.currentTarget.value))}
+						aria-label={radioActive ? 'Radio volume' : 'Volume'}
+					/>
+				</div>
+			{/if}
+
+			<div style="position:relative">
+				<button
+					class="iconbtn"
+					class:active={!radioActive && player.remote !== null}
+					type="button"
+					bind:this={castTrigger}
+					onclick={toggleDevicePicker}
+					aria-label="Cast and playback devices"
+					aria-expanded={deviceOpen}
+					title={!radioActive && player.remote ? `Playing on ${player.remote.name}` : 'Cast and playback devices'}
+				>
+					<Cast size={16} />
+				</button>
+				{#if deviceOpen}
+					<button
+						class="popoverbackdrop"
+						type="button"
+						aria-label="Close device list"
+						onclick={closeDevicePicker}
+					></button>
+					<div class="popover" role="dialog" aria-label="Playback devices" bind:this={popoverEl}>
+						{#if !radioActive && player.remote?.kind === 'cast'}
+							<div class="castactive">
+								<div class="castactivehead">
+									<Cast size={15} />
+									<span class="castactivename">{castTargetName}</span>
+									<span class="badge accent spacer">Casting</span>
+								</div>
+								<button
+									class="castdisconnect"
+									type="button"
+									bind:this={disconnectBtn}
+									onclick={disconnectCast}
+									disabled={disconnectingCast}
+									aria-busy={disconnectingCast}
+								>
+									<Power size={14} />
+									{disconnectingCast ? 'Disconnecting…' : 'Disconnect Chromecast'}
+								</button>
+								<p class="castactivenote">
+									{player.current
+										? 'Stops casting and continues in this browser'
+										: 'Ends the Chromecast session'}
+								</p>
+							</div>
+							<div class="popoversep"></div>
+						{/if}
+
+						{#if radioActive}
+							<p class="caststatus">Pair a Chromecast here for library playback. Live radio plays in this browser.</p>
+						{:else}
+							<p class="popovertitle">Play on</p>
+							<button
+								class="popoveritem"
+								class:active={player.remote === null}
+								type="button"
+								onclick={() => chooseRemote(null)}
+							>
+								<Monitor size={16} />
+								<span>
+									This browser
+									<small>Local playback</small>
+								</span>
+								{#if player.remote === null}<span class="badge ok spacer">Active</span>{/if}
+							</button>
+						{/if}
+
+						{#if switchableReceivers.length}
+							<div class="popoversep"></div>
+							<p class="popovertitle">{player.remote?.kind === 'cast' ? 'Switch to' : 'Cast receivers'}</p>
+							{#each switchableReceivers as receiver (receiver.id)}
+								<button
+									class="popoveritem"
+									disabled={radioActive}
+									type="button"
+									onclick={() => chooseRemote({ kind: 'cast', id: receiver.id, name: receiver.name })}
+								>
+									<Cast size={16} />
+									<span>
+										{receiver.name}
+										<small>Chromecast</small>
+									</span>
+								</button>
+							{/each}
+						{/if}
+
+						{#if detectedReceivers.length}
+							<div class="popoversep"></div>
+							<p class="popovertitle">Detected receivers</p>
+							{#each detectedReceivers as receiver (receiver.id)}
+								<button
+									class="popoveritem"
+									type="button"
+									onclick={() => pairAndPlay(receiver)}
+									disabled={pairingId !== null}
+								>
+									<Cast size={16} />
+									<span>
+										{receiver.name || receiver.model || 'Chromecast'}
+										<small>{pairingId === receiver.id ? 'Pairing…' : radioActive || !player.current ? 'Pair' : 'Pair & play'}</small>
+									</span>
+								</button>
+							{/each}
+						{/if}
+
+						<div class="popoversep"></div>
+						<div class="popoverfooter">
+							<button class="textbtn" type="button" onclick={scanCast} disabled={castLoading || pairingId !== null}>
+								Scan for Chromecast
+							</button>
+						</div>
+						<p class="caststatus" role="status">
+							{#if castLoading}
+								Scanning for Chromecast devices…
+							{:else if castError}
+								{castError}
+							{:else if cast && cast.receivers.length === 0}
+								No Chromecast devices found on the server’s network.
+							{/if}
+						</p>
+						{#if !radioActive}
+							<div class="popoversep"></div>
+							<p class="popovertitle">Companion devices</p>
+							{#if devicesLoading}
+								<p class="muted" style="font-size:10px;padding:4px 8px">Scanning…</p>
+							{:else if devices.length}
+								{#each devices as device (device.id)}
+									<button
+										class="popoveritem"
+										class:active={player.remote?.kind === 'device' && player.remote.id === device.id}
+										type="button"
+										onclick={() =>
+											chooseRemote({ kind: 'device', id: device.id, name: device.name })}
+									>
+										<Smartphone size={16} />
+										<span>
+											{device.name}
+											<small>{device.online ? 'Online' : 'Offline'} · {device.kind}</small>
+										</span>
+										<span class="badge {device.online ? 'ok' : ''} spacer">
+											{device.online ? 'Online' : 'Offline'}
+										</span>
+									</button>
+								{/each}
+							{:else}
+								<p class="muted" style="font-size:10px;padding:4px 8px">No companion devices registered.</p>
+							{/if}
+						{/if}
+						<div class="popoversep"></div>
+						<div class="popoverfooter">
+							<a class="textbtn" href="/settings?tab=playback" onclick={() => (deviceOpen = false)}>
+								Manage devices
+							</a>
+						</div>
+					</div>
+				{/if}
+			</div>
+
+			{#if !radioActive && player.current}
+				<button
+					class="playercount"
+					type="button"
+					onclick={() => toggleExpanded('queue')}
+					aria-label={`Open queue (${player.queue.length} tracks)`}
+					title="Open queue"
+				>
+					<ListMusic size={13} style="vertical-align:-2px;margin-right:3px" />
+					<span class="badge-count tabular">{player.queue.length}</span>
+				</button>
+
+				<button
+					class="iconbtn"
+					type="button"
+					onclick={() => player.quit()}
+					aria-label="Stop and close track"
+					title="Stop & close"
+				>
+					<X size={16} />
+				</button>
+			{/if}
+
+			<button
+				class="iconbtn playerbarexpand"
+				type="button"
+				onclick={() => toggleExpanded()}
+				aria-label={player.expanded ? 'Collapse now playing' : 'Expand now playing'}
+				aria-expanded={player.expanded}
+				title={player.expanded ? 'Collapse (L)' : 'Expand (L)'}
+			>
+				<ChevronDown size={17} />
+			</button>
+		</div>
+	</div>
+
+	<div class="playerbarexpansion">
+		<div>
+			{#if radioActive && radioStore.current}
+				{@const station = radioStore.current}
+				<div class="npsheet radiosheet">
+					<div class="npleft">
+						<div class="npart radioartwork">
+							{#if radioStore.artworkUrl}
+								<Cover src={radioStore.artworkUrl} alt="" cls="coverfill" loading="eager" />
+							{:else}
+								<Radio size={46} aria-hidden="true" />
+							{/if}
+						</div>
+						<div class="nptitledetails" style="min-width:0">
+							<span class="eyebrow">LIVE RADIO</span>
+							<h2 class="nptitle">{station.name}</h2>
+							<p class="radionpmeta" aria-live="polite">
+								{radioStore.nowPlaying || 'Live radio'}
+							</p>
+							<div class="npmeta">
+								{#if station.genre}
+									<span class="pill accent">{station.genre}</span>
+								{/if}
+								<a href="/radio" onclick={() => (player.expanded = false)}>Open Radio page</a>
+							</div>
+						</div>
+					</div>
+
+					<div class="npright">
+						<div class="radiopanel">
+							<div class="radiopaneltitle">
+								<span class="radiopulsedot" aria-hidden="true"></span>
+								<span>Live stream</span>
+							</div>
+							<p class="radiopanelcopy">
+								Live streams can’t be seeked — you’re hearing the broadcast as it happens.
+							</p>
+							<div class="npactions">
+								<button
+									class="filled"
+									type="button"
+									onclick={() => radioStore.toggle()}
+									aria-label={radioStore.playing ? 'Pause radio' : 'Play radio'}
+									title={radioStore.playing ? 'Pause radio (Space)' : 'Play radio (Space)'}
+								>
+									{#if radioStore.playing}<Pause size={14} /> Pause{:else}<Play size={14} /> Play{/if}
+								</button>
+								<button
+									class="outlined"
+									type="button"
+									onclick={() => radioStore.stop()}
+									aria-label="Stop radio"
+									title="Stop radio"
+								>
+									<Square size={13} /> Stop
+								</button>
+							</div>
+							<label class="expandedvolume radioexpandedvolume">
+								{#if barVolume === 0}<VolumeX size={15} />{:else}<Volume2 size={15} />{/if}
+								<input
+									type="range"
+									min="0"
+									max="1"
+									step="0.01"
+									value={barVolume}
+									style="--fill:{barVolume * 100}%"
+									oninput={(event) => radioStore.setVolume(Number(event.currentTarget.value))}
+									aria-label="Radio volume"
+								/>
+							</label>
+							{#if radioStore.playError}
+								<p class="formerror" role="alert" style="font-size:10.5px;margin:0">
+									{radioStore.playError}
+								</p>
+							{/if}
+							<p class="radiopanelfoot">Stopping returns the bar to your local track.</p>
+						</div>
+					</div>
+				</div>
+			{:else if player.current}
+				<div class="npsheet">
+					<div class="npleft">
+						<button
+							class="npart"
+							type="button"
+							onclick={() => (lightbox = true)}
+							aria-label="View full artwork"
+							title="View artwork"
+						>
+							<Cover src={npArtwork} alt="" cls="coverfill" loading="eager" />
+						</button>
+						<div
+							class="nptitledetails"
+							role="group"
+							aria-label="Track details"
+							style="min-width:0"
+							oncontextmenu={(event) => player.current && ui.openTrackMenu(player.current, event)}
+						>
+							{#if player.remote?.kind === 'cast'}
+								<div class="castline">
+									<Cast size={12} />
+									<span>Casting to {player.remote?.name}</span>
+								</div>
+							{/if}
+							<h2 class="nptitle">{npTitle}</h2>
+							<div class="npmeta">
+								<a
+									href={`/library?tab=artists&artist=${encodeURIComponent(npArtist)}`}
+									onclick={() => (player.expanded = false)}
+								>
+									{npArtist}
+								</a>
+								<span>·</span>
+								<a
+									href={`/library?tab=albums&album=${encodeURIComponent(npAlbum)}`}
+									onclick={() => (player.expanded = false)}
+								>
+									{npAlbum}
+								</a>
+								{#if player.current.year}<span>{player.current.year}</span>{/if}
+							</div>
+							<div style="margin-top:7px">
+								<span class="pill accent formatpill" title="Audio format">{formatBadge}</span>
+							</div>
+						</div>
+						<div class="npactions">
+							<button class="outlined" type="button" onclick={() => (addOpen = true)}>
+								<ListPlus size={14} /> Add to playlist
+							</button>
+							<button
+								class="outlined"
+								type="button"
+								onclick={() => toggleDevicePicker()}
+								title="Choose playback device"
+							>
+								<Cast size={14} /> {player.remote ? player.remote.name : 'This browser'}
+							</button>
+							<button
+								class="iconbtn"
+								type="button"
+								onclick={() => player.quit()}
+								aria-label="Stop and close track"
+								title="Stop & close"
+							>
+								<X size={16} />
+							</button>
+						</div>
+						{#if player.error}
+							<p class="formerror" role="alert" style="font-size:10.5px;margin:0">{player.error}</p>
+						{/if}
+						<label class="expandedvolume">
+							<Volume2 size={15} />
+							<input
+								type="range"
+								min="0"
+								max="1"
+								step="0.01"
+								value={player.muted ? 0 : player.volume}
+								style="--fill:{(player.muted ? 0 : player.volume) * 100}%"
+								oninput={(event) => player.setVolume(Number(event.currentTarget.value))}
+								aria-label="Volume"
+							/>
+						</label>
+					</div>
+
+					<div class="npright">
+						<div class="nptabs" role="tablist" aria-label="Now playing panels">
+							<button
+								class="nptab"
+								class:active={player.sheetTab === 'lyrics'}
+								type="button"
+								role="tab"
+								aria-selected={player.sheetTab === 'lyrics'}
+								onclick={() => (player.sheetTab = 'lyrics')}
+							>
+								Lyrics
+							</button>
+							<button
+								class="nptab"
+								class:active={player.sheetTab === 'queue'}
+								type="button"
+								role="tab"
+								aria-selected={player.sheetTab === 'queue'}
+								onclick={() => (player.sheetTab = 'queue')}
+							>
+								Up Next ({player.queue.length})
+							</button>
+							<span class="nptabspacer"></span>
+							{#if player.sheetTab === 'lyrics'}
+								<button class="textbtn" type="button" onclick={openLyricsEdit} title="Edit lyrics">
+									<Pencil size={13} /> Edit
+								</button>
+								<button
+									class="textbtn"
+									type="button"
+									onclick={() => player.refreshLyrics()}
+									disabled={player.lyricsLoading}
+									title="Refresh lyrics"
+								>
+									<RefreshCw size={13} class={player.lyricsLoading ? 'spin' : ''} /> Refresh
+								</button>
+							{/if}
+						</div>
+
+						{#if player.sheetTab === 'lyrics'}
+							{#if player.lyricsVariants.length > 1}
+								<div class="lyricstabs" role="tablist" aria-label="Lyrics language">
+									{#each player.lyricsVariants as variant (variant.id)}
+										<button
+											class="lyricstab"
+											class:active={player.activeLyricsVariant?.id === variant.id}
+											type="button"
+											role="tab"
+											aria-selected={player.activeLyricsVariant?.id === variant.id}
+											onclick={() => void player.selectLyricsVariant(variant.id)}
+										>
+											{variant.label}
+											{#if variant.kind === 'romaji' && player.romajiLoading && player.activeLyricsVariant?.id === variant.id}
+												<span class="romajispin" aria-hidden="true"></span>
+											{/if}
+										</button>
+									{/each}
+								</div>
+							{/if}
+							{#if player.lyricsLoading}
+								<div class="loadingline">Loading lyrics…</div>
+							{:else if player.romajiLoading && player.activeLyricsVariant?.kind === 'romaji'}
+								<div class="loadingline">Generating Romaji…</div>
+							{:else if player.lyricsLines.length}
+								<div
+									class="lyricslist"
+									bind:this={lyricsList}
+									onwheel={pauseAutoScroll}
+									ontouchmove={pauseAutoScroll}
+									role="group"
+									aria-label="Synced lyrics"
+								>
+									{#each player.lyricsLines as line, index (index)}
+										<button
+											class="lyricline"
+											class:active={index === activeLine}
+											class:past={index < activeLine}
+											type="button"
+											data-line={index}
+											onclick={() => seekTo(line.time)}
+											title={`Seek to ${formatTime(line.time)}`}
+										>
+											{line.text}
+										</button>
+									{/each}
+								</div>
+								{#if manualPaused}
+									<button class="tonal" type="button" onclick={resyncLyrics} style="align-self:flex-start">
+										<Music2 size={13} /> Sync to current
+									</button>
+								{/if}
+							{:else if player.lyricsPlain}
+								<div class="lyricsplain">{player.lyricsPlain}</div>
+							{:else}
+								<div class="lyricsempty">
+									<Music2 size={22} />
+									<span>No lyrics embedded or matched</span>
+									<div class="actions">
+										<button class="tonal" type="button" onclick={() => player.refreshLyrics()}>
+											<RefreshCw size={13} /> Search lyrics
+										</button>
+										<button class="outlined" type="button" onclick={openLyricsEdit}>
+											<Pencil size={13} /> Add manually
+										</button>
+									</div>
+								</div>
+							{/if}
+						{:else}
+							<div class="queueplayer">
+								<label>
+									<input
+										type="checkbox"
+										checked={player.autoAdvance}
+										onchange={(event) => (player.autoAdvance = event.currentTarget.checked)}
+									/>
+									Auto-advance
+								</label>
+								<span class="muted">{player.upcomingCount} queued</span>
+								<div class="actions" style="margin-left:auto">
+									<button
+										class="textbtn"
+										type="button"
+										onclick={saveQueueAsPlaylist}
+										disabled={savingQueue || !player.queue.length}
+									>
+										<Save size={13} /> Save as playlist
+									</button>
+									<button
+										class="textbtn"
+										type="button"
+										onclick={() => player.shuffleQueue()}
+										disabled={player.queue.length < 2}
+										title="Shuffle the upcoming queue"
+									>
+										<Shuffle size={13} /> Shuffle queue
+									</button>
+									<button
+										class="textbtn"
+										type="button"
+										onclick={() => player.clearUpNext()}
+										disabled={player.upcomingCount === 0}
+									>
+										<X size={13} /> Clear
+									</button>
+								</div>
+							</div>
+
+							{#if player.queue.length}
+								<ul class="queueitems" aria-label="Playback queue">
+									{#each player.queue as track, index (track.id + '-' + index)}
+										<li
+											class="queueitem"
+											class:current={index === player.index}
+											class:dragging={dragIndex === index}
+											class:dragover={dragOver === index}
+											draggable="true"
+											ondragstart={() => (dragIndex = index)}
+											ondragover={(event) => {
+												event.preventDefault();
+												dragOver = index;
+											}}
+											ondrop={(event) => {
+												event.preventDefault();
+												dropQueue(index);
+											}}
+											ondragend={() => {
+												dragIndex = null;
+												dragOver = null;
+											}}
+											oncontextmenu={(event) => ui.openTrackMenu(track, event)}
+										>
+											<span class="queuegrip" aria-hidden="true" title="Drag to reorder">
+												<GripVertical size={14} />
+											</span>
+											<span class="queueindex tabular">{index + 1}</span>
+											<Cover src={track.artworkUrl} alt="" />
+											<span class="queueitemtext">
+												<strong>{track.title}</strong>
+												<small>{track.artist} · {formatTime(track.durationSecs)}</small>
+											</span>
+											<button
+												class="iconbtn"
+												type="button"
+												onclick={() => player.playQueueItem(index)}
+												aria-label={`Play ${track.title}`}
+												title="Play"
+											>
+												<Play size={13} />
+											</button>
+											<button
+												class="iconbtn"
+												type="button"
+												onclick={() => player.removeFromQueue(index)}
+												aria-label={`Remove ${track.title} from queue`}
+												title="Remove"
+											>
+												<X size={13} />
+											</button>
+										</li>
+									{/each}
+								</ul>
+							{:else}
+								<div class="lyricsempty">
+									<ListMusic size={22} />
+									<span>The queue is empty</span>
+								</div>
+							{/if}
+						{/if}
+					</div>
+				</div>
+			{:else}
+				<div class="npsheet" style="grid-template-columns:minmax(0,1fr)">
+					<div class="lyricsempty" style="min-height:120px">
+						<img src={logo} alt="" width="42" height="42" />
+						<strong style="color:var(--text);font-size:14px">Nothing playing yet</strong>
+						<span>Pick a track from the library or resume your last listen.</span>
+						<div class="actions">
+							<button class="filled" type="button" onclick={() => player.resume()}>
+								<Play size={14} /> Resume
+							</button>
+							<button class="outlined" type="button" onclick={() => player.playRandom()}>
+								<Shuffle size={14} /> Shuffle library
+							</button>
+						</div>
+					</div>
+				</div>
+			{/if}
+		</div>
+	</div>
+</div>
+
+{#if lightbox && npArtwork}
+	<div class="modal-layer" role="presentation">
+		<button class="modal-scrim" type="button" aria-label="Close artwork" onclick={() => (lightbox = false)}></button>
+		<img
+			class="lightboxart"
+			src={npArtwork}
+			alt={`${npAlbum || 'Album'} artwork`}
+		/>
+	</div>
+{/if}
+
+<Modal open={lyricsEdit} title="Edit lyrics" wide onclose={() => (lyricsEdit = false)}>
+	<div class="modalbody">
+		<p class="muted" style="font-size:10.5px;margin-bottom:8px">
+			Paste synced LRC (with [mm:ss.xx] timestamps) or plain lyrics. Hitori detects the format.
+		</p>
+		<textarea bind:value={lyricsDraft} rows="14" placeholder="[00:12.00] First line…"></textarea>
+		<div class="modalfoot">
+			<button class="outlined" type="button" onclick={() => (lyricsEdit = false)}>Cancel</button>
+			<button class="filled" type="button" onclick={saveLyrics} disabled={savingLyrics}>
+				<Save size={14} /> {savingLyrics ? 'Saving…' : 'Save lyrics'}
+			</button>
+		</div>
+	</div>
+</Modal>
+
+<AddToPlaylistModal
+	open={addOpen}
+	trackIds={player.current ? [player.current.id] : []}
+	onclose={() => (addOpen = false)}
+/>
+
+<style>
+	.caststatus {
+		padding: 4px 8px;
+		font-size: 11px;
+		color: var(--muted);
+	}
+
+	.caststatus:empty {
+		padding: 0;
+		margin: 0;
+	}
+
+	.castactive {
+		padding: 10px;
+		border-radius: 10px;
+		background: color-mix(in srgb, var(--accent) 10%, var(--surface-high));
+		border: 1px solid color-mix(in srgb, var(--accent) 28%, transparent);
+	}
+
+	.castactivehead {
+		display: flex;
+		align-items: center;
+		gap: 7px;
+		color: var(--accent);
+	}
+
+	.castactivehead .spacer {
+		margin-left: auto;
+	}
+
+	.castactivename {
+		min-width: 0;
+		overflow: hidden;
+		white-space: nowrap;
+		text-overflow: ellipsis;
+		color: var(--text);
+		font-size: 12px;
+		font-weight: 600;
+	}
+
+	.castdisconnect {
+		display: flex;
+		align-items: center;
+		justify-content: center;
+		gap: 6px;
+		width: 100%;
+		min-height: 34px;
+		margin-top: 9px;
+		border-radius: 8px;
+		background: color-mix(in srgb, var(--danger) 15%, transparent);
+		border: 1px solid color-mix(in srgb, var(--danger) 38%, transparent);
+		color: var(--danger);
+		font-weight: 600;
+	}
+
+	.castdisconnect:hover:not(:disabled) {
+		background: color-mix(in srgb, var(--danger) 22%, transparent);
+		border-color: color-mix(in srgb, var(--danger) 55%, transparent);
+	}
+
+	.castdisconnect:disabled {
+		opacity: 0.78;
+		cursor: progress;
+	}
+
+	:global([data-theme='light']) .castdisconnect {
+		color: color-mix(in srgb, var(--danger) 60%, var(--text));
+	}
+
+	.castactivenote {
+		margin: 7px 0 0;
+		color: var(--muted);
+		font-size: 10px;
+		line-height: 1.35;
+		text-align: center;
+	}
+
+	.castline {
+		display: inline-flex;
+		align-items: center;
+		gap: 5px;
+		align-self: flex-start;
+		padding: 2px 9px;
+		margin-bottom: 2px;
+		border: 1px solid color-mix(in srgb, var(--accent) 32%, transparent);
+		border-radius: 999px;
+		background: color-mix(in srgb, var(--accent) 12%, transparent);
+		color: var(--accent);
+		font-size: 9.5px;
+		font-weight: 650;
+		letter-spacing: 0.01em;
+		line-height: 1.6;
+	}
+
+	.castline span {
+		white-space: nowrap;
+		overflow: hidden;
+		text-overflow: ellipsis;
+	}
+
+	.lyricstabs {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: center;
+		gap: 4px;
+	}
+
+	.lyricstab {
+		display: inline-flex;
+		align-items: center;
+		gap: 5px;
+		padding: 4px 10px;
+		border: 1px solid color-mix(in srgb, var(--line) 75%, transparent);
+		border-radius: 999px;
+		color: var(--muted);
+		font-size: 10px;
+		font-weight: 600;
+		line-height: 1.5;
+	}
+
+	.lyricstab:hover {
+		color: var(--text);
+		border-color: color-mix(in srgb, var(--text) 20%, transparent);
+	}
+
+	.lyricstab.active {
+		background: color-mix(in srgb, var(--accent) 16%, transparent);
+		border-color: color-mix(in srgb, var(--accent) 35%, transparent);
+		color: var(--accent);
+	}
+
+	.romajispin {
+		width: 9px;
+		height: 9px;
+		border: 1.5px solid color-mix(in srgb, var(--accent) 25%, transparent);
+		border-top-color: var(--accent);
+		border-radius: 50%;
+		animation: romajispin 0.8s linear infinite;
+	}
+
+	@keyframes romajispin {
+		to {
+			transform: rotate(360deg);
+		}
+	}
+
+	.radiobarcover {
+		display: grid;
+		place-items: center;
+		padding: 0;
+		color: var(--accent);
+	}
+
+	.radioidentity {
+		display: flex;
+		align-items: center;
+		gap: 6px;
+		min-width: 0;
+		flex: 1;
+	}
+
+	.radiolive {
+		flex: none;
+		display: inline-flex;
+		align-items: center;
+		padding: 1px 6px;
+		border: 1px solid color-mix(in srgb, var(--danger) 45%, transparent);
+		border-radius: 999px;
+		background: color-mix(in srgb, var(--danger) 16%, transparent);
+		color: var(--danger);
+		font-size: 8.5px;
+		font-weight: 750;
+		letter-spacing: 0.8px;
+		line-height: 1.5;
+	}
+
+	.radiolivehint {
+		display: flex;
+		align-items: center;
+		gap: 6px;
+		flex: 1;
+		min-width: 0;
+		color: var(--muted);
+		font-size: 10px;
+		white-space: nowrap;
+		overflow: hidden;
+	}
+
+	.radiolivehint span {
+		overflow: hidden;
+		text-overflow: ellipsis;
+	}
+
+	.radiosheet {
+		align-items: start;
+	}
+
+	.radioartwork {
+		display: grid;
+		place-items: center;
+		color: color-mix(in srgb, var(--accent) 72%, var(--muted));
+	}
+
+	.radionpmeta {
+		margin: 2px 0 0;
+		font-size: 12.5px;
+		color: var(--text);
+		overflow-wrap: anywhere;
+	}
+
+	.radiopanel {
+		display: flex;
+		flex-direction: column;
+		gap: 10px;
+		padding: 14px 16px;
+		border: 1px solid var(--line);
+		border-radius: 14px;
+		background: color-mix(in srgb, var(--text) 4%, transparent);
+	}
+
+	.radiopaneltitle {
+		display: flex;
+		align-items: center;
+		gap: 7px;
+		font-size: 11px;
+		font-weight: 650;
+		letter-spacing: 0.2px;
+	}
+
+	.radiopulsedot {
+		width: 7px;
+		height: 7px;
+		border-radius: 50%;
+		background: var(--danger);
+		box-shadow: 0 0 0 3px color-mix(in srgb, var(--danger) 22%, transparent);
+	}
+
+	.radiopanelcopy {
+		margin: 0;
+		font-size: 11px;
+		line-height: 1.55;
+		color: var(--muted);
+	}
+
+	.radioexpandedvolume {
+		margin: 0;
+	}
+
+	.radiopanelfoot {
+		margin: 0;
+		font-size: 10px;
+		color: var(--muted);
+	}
+
+	@media (max-width: 600px) {
+		.radiolivehint {
+			display: none;
+		}
+	}
+</style>

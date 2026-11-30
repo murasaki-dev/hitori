@@ -1,0 +1,13 @@
+/target
+/hitori-data/
+/music/
+/web/node_modules/
+/web/build/
+/web/.svelte-kit/
+.env
+/opencode.jsonc
+__pycache__/
+*.pyc
+*.db
+*.db-wal
+*.db-shm
