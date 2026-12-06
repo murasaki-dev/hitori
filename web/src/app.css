@@ -1294,6 +1294,7 @@ aside.resizing {
 .nptabs {
 	display: flex;
 	align-items: center;
+	flex-wrap: wrap;
 	gap: 4px;
 	border-bottom: 1px solid var(--line);
 	padding-bottom: 6px;

@@ -4,6 +4,7 @@
 		Cast,
 		ChevronDown,
 		GripVertical,
+		Headphones,
 		ListMusic,
 		ListPlus,
 		Menu,
@@ -22,13 +23,14 @@
 		SkipBack,
 		SkipForward,
 		Smartphone,
+		Sparkles,
 		Square,
 		Volume2,
 		VolumeX,
 		X
 	} from 'lucide-svelte';
 	import { api, type CastDiscover, type CastReceiver, type Device } from '$lib/stores/api';
-	import { player } from '$lib/stores/player.svelte';
+	import { player, type RemoteTarget, type SheetTab } from '$lib/stores/player.svelte';
 	import { radioStore } from '$lib/stores/radio.svelte';
 	import { appearanceStore } from '$lib/stores/appearance.svelte';
 	import { libraryStore } from '$lib/stores/library.svelte';
@@ -37,10 +39,22 @@
 	import { formatBitrate, formatSampleRate, formatTime } from '$lib/format';
 	import Cover from './Cover.svelte';
 	import Modal from './Modal.svelte';
+	import ListeningHost from './ListeningHost.svelte';
 	import AddToPlaylistModal from './AddToPlaylistModal.svelte';
 
 	let showRemaining = $state(false);
 	let deviceOpen = $state(false);
+	let bridgeSwitchTarget = $state<{ kind: 'browser' | RemoteTarget['kind']; id: string } | null>(null);
+	let bridgeClients = $state<{ id: string; name: string }[]>([]);
+	let bridgeAvailability = $state<Record<string, 'reachable' | 'unavailable' | 'unknown' | undefined>>({});
+	let bridgeOptions = $derived(
+		player.remote?.kind === 'mediabridge' && !bridgeClients.some((client) => client.id === player.remote?.id)
+			? [...bridgeClients, { id: player.remote.id, name: player.remote.name }]
+			: bridgeClients
+	);
+	let bridgeStatusLoading = $state(false);
+	let bridgeStatusFailed = $state(false);
+	let bridgeError = $state('');
 	let devices = $state<Device[]>([]);
 	let cast = $state<CastDiscover | null>(null);
 	let devicesLoading = $state(false);
@@ -201,7 +215,37 @@
 		deviceOpen = !deviceOpen;
 		if (deviceOpen) {
 			void scanCast();
-			if (!radioActive) void loadDevices();
+			if (!radioActive) {
+				void loadDevices();
+				void refreshBridgeStatus();
+			}
+		}
+	}
+
+	async function refreshBridgeStatus() {
+		if (bridgeStatusLoading) return;
+		bridgeStatusLoading = true;
+		bridgeStatusFailed = false;
+		try {
+			const selectedOutput = player.remote;
+			const { clients } = await api.mediaBridgeClients();
+			bridgeClients = clients.map(({ id, name }) => ({ id, name }));
+			bridgeAvailability = {};
+			await Promise.all(clients.map(async ({ id }) => {
+				try {
+					const status = await api.mediaBridgeStatus(id);
+					bridgeAvailability[id] = status.configured && status.available ? 'reachable' : 'unavailable';
+					if (selectedOutput?.kind === 'mediabridge' && selectedOutput.id === id && player.remote === selectedOutput) {
+						player.bridgeStatus = status;
+					}
+				} catch {
+					bridgeAvailability[id] = 'unknown';
+				}
+			}));
+		} catch {
+			bridgeStatusFailed = true;
+		} finally {
+			bridgeStatusLoading = false;
 		}
 	}
 
@@ -236,7 +280,21 @@
 		}
 	}
 
-	async function chooseRemote(target: { kind: 'cast' | 'device'; id: string; name: string } | null) {
+	async function chooseRemote(target: RemoteTarget | null) {
+		if (bridgeSwitchTarget) return;
+		if (target?.kind === 'mediabridge' || player.remote?.kind === 'mediabridge') {
+			bridgeSwitchTarget = target ?? { kind: 'browser', id: '' };
+			bridgeError = '';
+			try {
+				await player.setRemote(target);
+			} catch (error) {
+				bridgeError = error instanceof Error ? error.message : 'Could not switch playback output.';
+				toast.error(bridgeError);
+			} finally {
+				bridgeSwitchTarget = null;
+			}
+			return;
+		}
 		// Single cast exit path: never bypass the receiver shutdown via setRemote(null).
 		if (target === null && player.remote?.kind === 'cast') {
 			await disconnectCast();
@@ -346,7 +404,7 @@
 		player.seek(value);
 	}
 
-	function toggleExpanded(tab?: 'lyrics' | 'queue') {
+	function toggleExpanded(tab?: SheetTab) {
 		if (tab) {
 			player.sheetTab = tab;
 			player.expanded = true;
@@ -644,7 +702,7 @@
 									type="button"
 									bind:this={disconnectBtn}
 									onclick={disconnectCast}
-									disabled={disconnectingCast}
+									disabled={disconnectingCast || bridgeSwitchTarget !== null}
 									aria-busy={disconnectingCast}
 								>
 									<Power size={14} />
@@ -667,6 +725,8 @@
 								class="popoveritem"
 								class:active={player.remote === null}
 								type="button"
+								aria-pressed={player.remote === null}
+								disabled={bridgeSwitchTarget !== null}
 								onclick={() => chooseRemote(null)}
 							>
 								<Monitor size={16} />
@@ -674,8 +734,36 @@
 									This browser
 									<small>Local playback</small>
 								</span>
-								{#if player.remote === null}<span class="badge ok spacer">Active</span>{/if}
+								{#if bridgeSwitchTarget?.kind === 'browser'}<span class="spacer" role="status">Switching…</span>{:else if player.remote === null}<span class="badge ok spacer">Selected</span>{/if}
 							</button>
+							{#each bridgeOptions as client (client.id)}
+								{@const selected = player.remote?.kind === 'mediabridge' && player.remote.id === client.id}
+								{@const checked = bridgeAvailability[client.id]}
+								{@const reachability = checked === 'unknown' ? checked :
+									selected && player.bridgeStatus ? (player.bridgeStatus.available ? 'reachable' : 'unavailable') : checked}
+								<button class="popoveritem bridge-option" class:active={selected} type="button"
+									aria-pressed={selected} disabled={bridgeStatusFailed || reachability !== 'reachable' || bridgeSwitchTarget !== null}
+									onclick={() => chooseRemote({ kind: 'mediabridge', id: client.id, name: client.name })}>
+									<Monitor size={16} />
+									<span class="bridge-name">{client.name}<small>MediaBridge</small></span>
+									{#if bridgeSwitchTarget?.kind === 'mediabridge' && bridgeSwitchTarget.id === client.id}
+										<span class="spacer" role="status">Switching…</span>
+									{:else if selected}
+										<span class="badge spacer">{reachability === 'unavailable' ? 'Selected · Unavailable' : reachability === 'unknown' ? 'Selected · Could not check' : 'Selected'}</span>
+									{:else if reachability !== 'reachable'}
+										<span class="badge spacer">{reachability === 'unavailable' ? 'Unavailable' : reachability === 'unknown' ? 'Could not check' : 'Checking…'}</span>
+									{/if}
+								</button>
+							{/each}
+							{#if bridgeStatusLoading && !bridgeOptions.length}
+								<p class="caststatus" role="status">Checking MediaBridge…</p>
+							{:else if bridgeStatusFailed}
+								<p class="caststatus" role="status">Could not refresh MediaBridge endpoints. Retry to check which devices are available.</p>
+							{/if}
+							{#if !bridgeStatusLoading && (bridgeStatusFailed || bridgeOptions.some((client) => bridgeAvailability[client.id] !== 'reachable') || player.bridgeStatus?.available === false)}
+								<button class="textbtn" type="button" onclick={refreshBridgeStatus} disabled={bridgeSwitchTarget !== null}>Retry MediaBridge</button>
+							{/if}
+							{#if bridgeError}<p class="caststatus" role="alert">{bridgeError}</p>{/if}
 						{/if}
 
 						{#if switchableReceivers.length}
@@ -684,7 +772,7 @@
 							{#each switchableReceivers as receiver (receiver.id)}
 								<button
 									class="popoveritem"
-									disabled={radioActive}
+									disabled={radioActive || bridgeSwitchTarget !== null}
 									type="button"
 									onclick={() => chooseRemote({ kind: 'cast', id: receiver.id, name: receiver.name })}
 								>
@@ -693,6 +781,7 @@
 										{receiver.name}
 										<small>Chromecast</small>
 									</span>
+									{#if bridgeSwitchTarget?.kind === 'cast' && bridgeSwitchTarget.id === receiver.id}<span class="spacer" role="status">Switching…</span>{/if}
 								</button>
 							{/each}
 						{/if}
@@ -705,7 +794,7 @@
 									class="popoveritem"
 									type="button"
 									onclick={() => pairAndPlay(receiver)}
-									disabled={pairingId !== null}
+									disabled={pairingId !== null || bridgeSwitchTarget !== null}
 								>
 									<Cast size={16} />
 									<span>
@@ -742,6 +831,7 @@
 										class="popoveritem"
 										class:active={player.remote?.kind === 'device' && player.remote.id === device.id}
 										type="button"
+										disabled={bridgeSwitchTarget !== null}
 										onclick={() =>
 											chooseRemote({ kind: 'device', id: device.id, name: device.name })}
 									>
@@ -750,9 +840,11 @@
 											{device.name}
 											<small>{device.online ? 'Online' : 'Offline'} · {device.kind}</small>
 										</span>
-										<span class="badge {device.online ? 'ok' : ''} spacer">
-											{device.online ? 'Online' : 'Offline'}
-										</span>
+										{#if bridgeSwitchTarget?.kind === 'device' && bridgeSwitchTarget.id === device.id}
+											<span class="spacer" role="status">Switching…</span>
+										{:else}
+											<span class="badge {device.online ? 'ok' : ''} spacer">{device.online ? 'Online' : 'Offline'}</span>
+										{/if}
 									</button>
 								{/each}
 							{:else}
@@ -770,6 +862,17 @@
 			</div>
 
 			{#if !radioActive && player.current}
+				<button
+					class="iconbtn"
+					class:active={player.current.recognitionStatus !== 'matched'}
+					type="button"
+					onclick={() => player.current && ui.openRecognize(player.current)}
+					aria-label="Match track metadata"
+					title={player.current.recognitionStatus === 'matched' ? 'Re-match track metadata' : 'Match track metadata'}
+				>
+					<Sparkles size={15} />
+				</button>
+
 				<button
 					class="playercount"
 					type="button"
@@ -793,6 +896,17 @@
 			{/if}
 
 			<button
+				class="iconbtn"
+				type="button"
+				onclick={() => toggleExpanded('room')}
+				aria-label="Listening room"
+				aria-expanded={player.expanded && player.sheetTab === 'room'}
+				title="Listening room"
+			>
+				<Headphones size={16} />
+			</button>
+
+			<button
 				class="iconbtn playerbarexpand"
 				type="button"
 				onclick={() => toggleExpanded()}
@@ -805,9 +919,18 @@
 		</div>
 	</div>
 
+	<ListeningHost {radioActive} visible={player.expanded && player.sheetTab === 'room'}>
+		{#snippet children(roomPanel)}
 	<div class="playerbarexpansion">
 		<div>
-			{#if radioActive && radioStore.current}
+			{#if player.sheetTab === 'room' && (!player.current || radioActive)}
+				<section class="npsheet standalone-room" aria-label="Listening room">
+					<div class="room-tabpanel">
+						<button class="textbtn" type="button" onclick={() => (player.sheetTab = 'lyrics')}>Back to playback</button>
+						{@render roomPanel()}
+					</div>
+				</section>
+			{:else if radioActive && radioStore.current}
 				{@const station = radioStore.current}
 				<div class="npsheet radiosheet">
 					<div class="npleft">
@@ -931,6 +1054,13 @@
 							</div>
 						</div>
 						<div class="npactions">
+							<button
+								class="outlined"
+								type="button"
+								onclick={() => player.current && ui.openRecognize(player.current)}
+							>
+								<Sparkles size={14} /> Match track
+							</button>
 							<button class="outlined" type="button" onclick={() => (addOpen = true)}>
 								<ListPlus size={14} /> Add to playlist
 							</button>
@@ -992,6 +1122,17 @@
 							>
 								Up Next ({player.queue.length})
 							</button>
+							<button
+								class="nptab"
+								class:active={player.sheetTab === 'room'}
+								aria-controls="listening-room-panel"
+								type="button"
+								role="tab"
+								aria-selected={player.sheetTab === 'room'}
+								onclick={() => (player.sheetTab = 'room')}
+							>
+								Room
+							</button>
 							<span class="nptabspacer"></span>
 							{#if player.sheetTab === 'lyrics'}
 								<button class="textbtn" type="button" onclick={openLyricsEdit} title="Edit lyrics">
@@ -1009,7 +1150,11 @@
 							{/if}
 						</div>
 
-						{#if player.sheetTab === 'lyrics'}
+						{#if player.sheetTab === 'room'}
+							<div id="listening-room-panel" class="room-tabpanel" role="tabpanel" aria-label="Room">
+								{@render roomPanel()}
+							</div>
+						{:else if player.sheetTab === 'lyrics'}
 							{#if player.lyricsVariants.length > 1}
 								<div class="lyricstabs" role="tablist" aria-label="Lyrics language">
 									{#each player.lyricsVariants as variant (variant.id)}
@@ -1086,6 +1231,14 @@
 										onchange={(event) => (player.autoAdvance = event.currentTarget.checked)}
 									/>
 									Auto-advance
+								</label>
+								<label title="Add tracks with the same genre near the end of the queue">
+									<input
+										type="checkbox"
+										checked={player.autoQueue}
+										onchange={(event) => player.setAutoQueue(event.currentTarget.checked)}
+									/>
+									Auto-queue
 								</label>
 								<span class="muted">{player.upcomingCount} queued</span>
 								<div class="actions" style="margin-left:auto">
@@ -1175,6 +1328,9 @@
 								<div class="lyricsempty">
 									<ListMusic size={22} />
 									<span>The queue is empty</span>
+									<button class="tonal emptyroom" type="button" onclick={() => (player.sheetTab = 'room')}>
+										<Headphones size={14} /> Open listening room
+									</button>
 								</div>
 							{/if}
 						{/if}
@@ -1199,6 +1355,8 @@
 			{/if}
 		</div>
 	</div>
+		{/snippet}
+	</ListeningHost>
 </div>
 
 {#if lightbox && npArtwork}
@@ -1234,6 +1392,20 @@
 />
 
 <style>
+	.bridge-option .bridge-name { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+	.bridge-option .badge { max-width: 45%; white-space: normal; text-align: end; }
+
+	.npsheet.standalone-room { grid-template-columns: minmax(0, 1fr); }
+	.room-tabpanel { min-height: 0; overflow: auto; padding: 8px; border-radius: 10px; background: var(--md-sys-color-surface-container-high, #211c2b); }
+	@media (max-width: 600px) {
+		.nptabs .nptab { min-height: 44px; }
+		.nptabs .textbtn { min-height: 44px; }
+	}
+	@media (max-width: 480px) {
+		.nptabspacer { flex-basis: 100%; }
+	}
+	.emptyroom { min-height: 44px; }
+
 	.caststatus {
 		padding: 4px 8px;
 		font-size: 11px;

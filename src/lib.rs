@@ -1,5 +1,8 @@
+﻿mod audiomuse_catalog;
+pub mod audiomuse;
 pub mod api;
 pub mod appearance;
+mod auth;
 pub mod cast;
 pub mod config;
 pub mod db;
@@ -7,7 +10,9 @@ pub mod devices;
 pub mod downloads;
 pub mod error;
 pub mod file_ops;
+mod mediabridge;
 pub mod library;
+mod listening;
 pub mod metadata;
 pub mod models;
 pub mod obscura;
@@ -21,3 +26,5 @@ pub mod state;
 pub mod storage;
 pub mod stats;
 pub mod stream;
+
+

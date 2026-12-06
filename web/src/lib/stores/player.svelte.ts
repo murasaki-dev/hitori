@@ -2,15 +2,16 @@
 // scrobbling, Media Session, keyboard shortcuts, and Cast/Companion routing.
 
 import { browser } from '$app/environment';
-import { api, type CastStatus, type Lyrics, type Track } from './api';
+import { api, ApiError, type CastStatus, type Lyrics, type MediaBridgeStatus, type Track } from './api';
 import { settingsStore } from './settings.svelte';
 import { toast } from './toast.svelte';
 import { streamUrlFor } from '../format';
+import { NextAudio, nearTrackEnd, releaseAudio } from '../nextAudio';
 import { buildLyricsVariants, stripLrcTimestamps, type LyricsVariant } from '../lyrics';
 
 export type RepeatMode = 'off' | 'all' | 'one';
-export type RemoteTarget = { kind: 'cast' | 'device'; id: string; name: string };
-export type SheetTab = 'lyrics' | 'queue';
+export type RemoteTarget = { kind: 'cast' | 'device' | 'mediabridge'; id: string; name: string };
+export type SheetTab = 'lyrics' | 'queue' | 'room';
 
 export interface LrcLine {
 	time: number;
@@ -54,6 +55,13 @@ function messageOf(error: unknown, fallback: string): string {
 
 const LAST_TRACK_KEY = 'hitori-last-track';
 const VOLUME_KEY = 'hitori-volume';
+const AUTO_QUEUE_BATCH = 5;
+const AUTO_QUEUE_CANDIDATE_LIMIT = 100;
+const AUTO_QUEUE_HISTORY_LIMIT = 50;
+
+function normalizedGenre(genre: string | null) {
+	return genre?.normalize('NFKC').trim().replace(/\s+/g, ' ').toLowerCase() ?? '';
+}
 
 class PlayerStore {
 	current = $state<Track | null>(null);
@@ -74,6 +82,10 @@ class PlayerStore {
 	generatedRomaji = $state<string | null>(null);
 	romajiLoading = $state(false);
 	remote = $state<RemoteTarget | null>(null);
+	bridgeStatus = $state<MediaBridgeStatus | null>(null);
+	switchingBridge = $state(false);
+	#bridgePlaybackId: string | undefined;
+	#bridgeFinished = false;
 	castStatus = $state<CastStatus | null>(null);
 	castNowPlaying = $state<{
 		title: string;
@@ -84,6 +96,7 @@ class PlayerStore {
 	error = $state('');
 	lastTrack = $state<Track | null>(null);
 	autoAdvance = $state(true);
+	autoQueue = $state(false);
 
 	lyricsVariants = $derived(buildLyricsVariants(this.lyrics));
 	activeLyricsVariant = $derived.by((): LyricsVariant | null => {
@@ -105,7 +118,12 @@ class PlayerStore {
 				: null
 	);
 
+	#recentTrackIds: number[] = [];
+	#queuePlaybackVersion = 0;
+	#autoQueueLookup: { queue: Track[]; version: number; pending: Promise<void> } | null = null;
 	#audio: HTMLAudioElement | null = null;
+	#nextAudio = new NextAudio();
+	#allowAutoQueue = true;
 	#session = { trackId: 0, secs: 0, scrobbled: false, lastTime: 0 };
 	#pollId: ReturnType<typeof setInterval> | null = null;
 	#castEpoch = 0;
@@ -182,12 +200,16 @@ class PlayerStore {
 
 	ensureAudio(): HTMLAudioElement {
 		if (this.#audio) return this.#audio;
-		const audio = new Audio();
+		return this.#activateAudio(new Audio());
+	}
+
+	#activateAudio(audio: HTMLAudioElement) {
 		audio.preload = 'metadata';
 		audio.volume = this.volume;
 		audio.muted = this.muted;
 
 		audio.addEventListener('timeupdate', () => {
+			if (this.#audio !== audio) return;
 			const now = audio.currentTime || 0;
 			const delta = now - this.#session.lastTime;
 			if (!audio.paused && delta > 0 && delta < 2) this.#session.secs += delta;
@@ -197,19 +219,23 @@ class PlayerStore {
 			this.maybeScrobble(false);
 		});
 		audio.addEventListener('loadedmetadata', () => {
+			if (this.#audio !== audio) return;
 			if (audio.duration && Number.isFinite(audio.duration)) this.duration = audio.duration;
 			this.#session.lastTime = audio.currentTime || 0;
 		});
 		audio.addEventListener('play', () => {
+			if (this.#audio !== audio) return;
 			this.playing = true;
 			this.#session.lastTime = audio.currentTime || 0;
 		});
 		audio.addEventListener('pause', () => {
+			if (this.#audio !== audio) return;
 			if (this.remote) return;
 			this.playing = false;
 		});
-		audio.addEventListener('ended', () => this.onEnded());
+		audio.addEventListener('ended', () => { if (this.#audio === audio) this.onEnded(); });
 		audio.addEventListener('error', () => {
+			if (this.#audio !== audio) return;
 			if (!this.current || this.remote) return;
 			this.playing = false;
 			this.error = 'This file could not be played. It may have moved or be unsupported.';
@@ -219,8 +245,9 @@ class PlayerStore {
 		return audio;
 	}
 
-	async playTracks(tracks: Track[], startIndex = 0) {
+	async playTracks(tracks: Track[], startIndex = 0, { allowAutoQueue = true } = {}) {
 		if (!tracks.length) return;
+		this.#allowAutoQueue = allowAutoQueue;
 		let list = [...tracks];
 		let start = Math.min(Math.max(0, startIndex), list.length - 1);
 		if (this.shuffle && list.length > 1) {
@@ -235,6 +262,7 @@ class PlayerStore {
 	/** Play a list in random order (Shuffle All / Shuffle Album). */
 	async playShuffled(tracks: Track[]) {
 		if (!tracks.length) return;
+		this.#allowAutoQueue = true;
 		this.queue = shuffled(tracks);
 		await this.playAt(0);
 	}
@@ -243,12 +271,19 @@ class PlayerStore {
 		await this.playTracks([track], 0);
 	}
 
+	async playSingleTrack(track: Track) {
+		await this.playTracks([track], 0, { allowAutoQueue: false });
+	}
+
 	async playAt(index: number) {
 		if (index < 0 || index >= this.queue.length) return;
+		this.#queuePlaybackVersion += 1;
 		this.index = index;
 		this.current = this.queue[index];
 		this.rememberLast(this.current);
-		await this.startCurrent();
+		const starting = this.startCurrent();
+		void this.#refillAutoQueue();
+		await starting;
 	}
 
 	async startCurrent(fromTime = 0, autoplay = true) {
@@ -264,8 +299,10 @@ class PlayerStore {
 		this.setMediaSession(track);
 
 		if (this.remote) {
+			this.#nextAudio.clear();
 			this.#audio?.pause();
 			this.playing = autoplay;
+			let bridgeEpoch: number | undefined;
 			try {
 				if (this.remote.kind === 'cast') {
 					await api.castPlay({
@@ -275,12 +312,31 @@ class PlayerStore {
 						paused: !autoplay
 					});
 					this.startCastPolling();
+				} else if (this.remote.kind === 'mediabridge') {
+					this.stopCastPolling();
+					this.#bridgePlaybackId = undefined;
+					bridgeEpoch = this.#castEpoch;
+					const output = this.remote;
+					const { playbackId } = await api.mediaBridgePlay({ trackId: track.id, position: fromTime, autoplay }, output.id);
+					if (bridgeEpoch !== this.#castEpoch || this.current !== track || this.remote !== output) {
+						await api.mediaBridgeCommand('stop', undefined, playbackId, output.id).catch(() => {});
+						return;
+					}
+					this.#bridgePlaybackId = playbackId;
+					this.#startBridgePolling();
 				} else {
 					await api.deviceCommand(this.remote.id, { type: 'load', trackId: track.id });
 					if (autoplay) await api.deviceCommand(this.remote.id, { type: 'play' });
 				}
 				return;
 			} catch (error) {
+				if (bridgeEpoch !== undefined && bridgeEpoch !== this.#castEpoch) return;
+				if (this.remote?.kind === 'mediabridge') {
+					this.playing = false;
+					this.#startBridgePolling();
+					toast.error(messageOf(error, 'MediaBridge could not start this track'));
+					return;
+				}
 				toast.error(messageOf(error, 'Remote playback failed; switched back to this browser'));
 				this.stopCastPolling();
 				this.remote = null;
@@ -292,15 +348,22 @@ class PlayerStore {
 	async startLocal(at = 0, shouldPlay = true) {
 		const track = this.current;
 		if (!track) return;
-		const audio = this.ensureAudio();
+		const url = streamUrlFor(track);
+		const previous = this.#audio;
+		const warmed = this.#nextAudio.take(url);
+		this.#nextAudio.clear();
+		const audio = warmed ? this.#activateAudio(warmed) : this.ensureAudio();
+		if (warmed && previous) releaseAudio(previous);
 		this.#session.lastTime = at;
-		audio.src = streamUrlFor(track);
+		if (!warmed) audio.src = url;
 		try {
 			audio.currentTime = 0;
 		} catch {
 			/* metadata not ready yet */
 		}
-		if (at > 0) {
+		if (at > 0 && audio.readyState >= 1) {
+			audio.currentTime = at;
+		} else if (at > 0) {
 			audio.addEventListener(
 				'loadedmetadata',
 				() => {
@@ -315,14 +378,21 @@ class PlayerStore {
 		}
 		this.time = at;
 		if (!shouldPlay) {
-			audio.load();
+			if (!warmed) audio.load();
 			this.playing = false;
 			return;
 		}
 		try {
 			await audio.play();
-			this.playing = true;
+			if (this.#audio === audio) this.playing = true;
 		} catch (error) {
+			if (this.#audio !== audio || this.current !== track) return;
+			if (warmed) {
+				releaseAudio(warmed);
+				this.#audio = previous;
+				await this.startLocal(at, shouldPlay);
+				return;
+			}
 			this.playing = false;
 			this.error = 'Playback was blocked by the browser. Press play to start.';
 			console.warn('playback blocked', error);
@@ -341,6 +411,9 @@ class PlayerStore {
 			try {
 				if (this.remote.kind === 'cast') {
 					await api.castCommand({ receiver: this.remote.id, command });
+				} else if (this.remote.kind === 'mediabridge') {
+					if (!this.#bridgePlaybackId && command === 'play') await this.startCurrent(this.time, true);
+					else if (this.#bridgePlaybackId) await api.mediaBridgeCommand(command === 'play' ? 'resume' : 'pause', undefined, this.#bridgePlaybackId, this.remote.id);
 				} else {
 					await api.deviceCommand(this.remote.id, { type: command });
 				}
@@ -383,12 +456,19 @@ class PlayerStore {
 	}
 
 	stop() {
+		this.#nextAudio.clear();
+		this.#queuePlaybackVersion += 1;
 		this.#audio?.pause();
 		this.#audio?.removeAttribute('src');
 		this.#audio?.load();
 		if (this.remote) {
 			if (this.remote.kind === 'cast') {
 				void api.castCommand({ receiver: this.remote.id, command: 'stop' }).catch(() => {});
+			} else if (this.remote.kind === 'mediabridge') {
+				this.stopCastPolling();
+				const playbackId = this.#bridgePlaybackId;
+				this.#bridgePlaybackId = undefined;
+				if (playbackId) void api.mediaBridgeCommand('stop', undefined, playbackId, this.remote.id).catch((error) => toast.error(messageOf(error, 'Could not stop MediaBridge')));
 			} else {
 				void api.deviceCommand(this.remote.id, { type: 'stop' }).catch(() => {});
 			}
@@ -459,6 +539,18 @@ class PlayerStore {
 
 	async next(manual = true) {
 		if (!this.queue.length) return;
+		if (this.upcomingCount === 0) {
+			const pending = this.#refillAutoQueue();
+			if (pending) {
+				const version = this.#queuePlaybackVersion;
+				await pending;
+				if (version !== this.#queuePlaybackVersion || (!manual && !this.autoAdvance)) return;
+				if (!manual && this.repeat === 'one') {
+					await this.startCurrent(0, true);
+					return;
+				}
+			}
+		}
 		if (this.index < this.queue.length - 1) {
 			await this.playAt(this.index + 1);
 			return;
@@ -470,6 +562,9 @@ class PlayerStore {
 		if (manual) {
 			this.pause();
 			this.seek(0);
+		} else {
+			this.playing = false;
+			this.time = this.duration;
 		}
 	}
 
@@ -500,11 +595,15 @@ class PlayerStore {
 			}
 		}
 		if (this.remote) {
+			const output = this.remote;
+			const playbackId = this.#bridgePlaybackId;
 			if (this.#seekTimer) clearTimeout(this.#seekTimer);
 			this.#seekTimer = setTimeout(() => {
-				if (!this.remote) return;
+				if (this.remote !== output) return;
 				if (this.remote.kind === 'cast') {
 					void api.castCommand({ receiver: this.remote.id, command: 'seek', value: target }).catch(() => {});
+				} else if (this.remote.kind === 'mediabridge') {
+					if (playbackId && playbackId === this.#bridgePlaybackId) void api.mediaBridgeCommand('seek', target, playbackId, output.id).catch((error) => toast.error(messageOf(error, 'Could not seek on MediaBridge')));
 				} else {
 					void api
 						.deviceCommand(this.remote.id, { type: 'seek', position: target })
@@ -527,13 +626,17 @@ class PlayerStore {
 			/* ignore */
 		}
 		if (this.remote) {
+			const output = this.remote;
+			const playbackId = this.#bridgePlaybackId;
 			if (this.#volumeTimer) clearTimeout(this.#volumeTimer);
 			this.#volumeTimer = setTimeout(() => {
-				if (!this.remote) return;
+				if (this.remote !== output) return;
 				if (this.remote.kind === 'cast') {
 					void api
 						.castCommand({ receiver: this.remote.id, command: 'volume', value: Math.round(this.volume * 100) })
 						.catch(() => {});
+				} else if (this.remote.kind === 'mediabridge') {
+					if (playbackId && playbackId === this.#bridgePlaybackId) void api.mediaBridgeCommand('volume', this.muted ? 0 : this.volume, playbackId, output.id).catch((error) => toast.error(messageOf(error, 'Could not change MediaBridge volume')));
 				} else {
 					void api
 						.deviceCommand(this.remote.id, { type: 'volume', value: Math.round(this.volume * 100) })
@@ -552,6 +655,8 @@ class PlayerStore {
 				void api
 					.castCommand({ receiver: this.remote.id, command: 'volume', value: Math.round(value * 100) })
 					.catch(() => {});
+			} else if (this.remote.kind === 'mediabridge') {
+				if (this.#bridgePlaybackId) void api.mediaBridgeCommand('volume', value, this.#bridgePlaybackId, this.remote.id).catch((error) => toast.error(messageOf(error, 'Could not change MediaBridge volume')));
 			} else {
 				void api
 					.deviceCommand(this.remote.id, { type: 'volume', value: Math.round(value * 100) })
@@ -599,6 +704,58 @@ class PlayerStore {
 		toast.push(
 			this.repeat === 'off' ? 'Repeat off' : this.repeat === 'all' ? 'Repeat all' : 'Repeat one'
 		);
+	}
+
+	setAutoQueue(enabled: boolean) {
+		this.autoQueue = enabled;
+		this.#autoQueueLookup = null;
+		if (enabled) void this.#refillAutoQueue();
+	}
+
+	#refillAutoQueue(): Promise<void> | undefined {
+		const track = this.current;
+		const genre = normalizedGenre(track?.genre ?? null);
+		if (!this.#allowAutoQueue || !this.autoQueue || this.repeat !== 'off' || !track?.genre || !genre || this.upcomingCount > 1) return;
+
+		const queue = this.queue;
+		const version = this.#queuePlaybackVersion;
+		const existing = this.#autoQueueLookup;
+		if (existing?.queue === queue && existing.version === version) return existing.pending;
+
+		const pending = this.#loadAutoQueueCandidates(track.genre, genre)
+			.then((candidates) => {
+				if (
+					this.#autoQueueLookup?.pending !== pending || !this.autoQueue ||
+					this.repeat !== 'off' || this.#queuePlaybackVersion !== version || this.queue !== queue
+				) return;
+
+				const excluded = new Set([...queue.map((item) => item.id), ...this.#recentTrackIds]);
+				const batch: Track[] = [];
+				for (const candidate of this.shuffle ? shuffled(candidates) : candidates) {
+					if (excluded.has(candidate.id) || normalizedGenre(candidate.genre) !== genre) continue;
+					excluded.add(candidate.id);
+					batch.push(candidate);
+					if (batch.length === AUTO_QUEUE_BATCH) break;
+				}
+				if (batch.length) this.queue = [...queue, ...batch];
+			});
+		this.#autoQueueLookup = { queue, version, pending };
+		return pending;
+	}
+
+	async #loadAutoQueueCandidates(rawGenre: string, normalized: string): Promise<Track[]> {
+		const library = await api.library().catch(() => null);
+		// The track filter is case-insensitive for ASCII but compares other characters literally.
+		const genres = new Map<string, string>();
+		for (const genre of [rawGenre, ...(library?.genres ?? [])]) {
+			if (normalizedGenre(genre) !== normalized) continue;
+			const key = genre.replace(/[A-Z]/g, (letter) => letter.toLowerCase());
+			genres.set(key, genre);
+		}
+		const lists = await Promise.allSettled(
+			[...genres.values()].map((genre) => api.tracks({ genre, limit: AUTO_QUEUE_CANDIDATE_LIMIT }))
+		);
+		return lists.flatMap((result) => result.status === 'fulfilled' ? result.value.tracks : []);
 	}
 
 	addNext(track: Track) {
@@ -683,7 +840,24 @@ class PlayerStore {
 		this.index = currentId !== undefined ? next.findIndex((t) => t.id === currentId) : -1;
 	}
 
+	/** Play an existing queue entry without replacing the queue (room commands). */
+	async playTrackInQueue(trackId: number) {
+		const index = this.queue.findIndex((track) => track.id === trackId);
+		if (index < 0) return false;
+		await this.playAt(index);
+		return true;
+	}
+
+	/** Reorder a queue entry by id and keep the current track (room commands). */
+	moveQueueItem(trackId: number, toIndex: number) {
+		const from = this.queue.findIndex((track) => track.id === trackId);
+		if (from < 0) return false;
+		this.moveQueue(from, toIndex);
+		return true;
+	}
+
 	clearUpNext() {
+		this.#queuePlaybackVersion += 1;
 		if (this.index < 0) {
 			this.queue = [];
 			return;
@@ -691,8 +865,119 @@ class PlayerStore {
 		this.queue = this.queue.slice(0, this.index + 1);
 	}
 
+	#startBridgePolling() {
+		this.stopCastPolling();
+		this.#bridgeFinished = false;
+		const epoch = this.#castEpoch;
+		let pending = false;
+		this.#pollId = setInterval(async () => {
+			if (pending || this.switchingBridge || this.remote?.kind !== 'mediabridge') return;
+			pending = true;
+			const current = this.current;
+			const version = this.#queuePlaybackVersion;
+			try {
+				const status = await api.mediaBridgeStatus(this.remote.id);
+				if (epoch !== this.#castEpoch || this.switchingBridge || version !== this.#queuePlaybackVersion || current !== this.current) return;
+				this.bridgeStatus = status;
+				const playback = status.playback;
+				if (!status.available || !current || !this.#bridgePlaybackId || playback?.playbackId !== this.#bridgePlaybackId ||
+					playback.trackId !== current.id || playback.state === 'unrelated') return;
+				this.time = playback.position;
+				this.duration = playback.duration || current.durationSecs;
+				this.playing = playback.state === 'playing';
+				if (playback.state === 'finished' && !this.#bridgeFinished) {
+					this.#bridgeFinished = true;
+					this.onEnded();
+				}
+			} catch {
+				if (epoch === this.#castEpoch && !this.switchingBridge && this.bridgeStatus) {
+					this.bridgeStatus = { ...this.bridgeStatus, available: false };
+				}
+			} finally {
+				pending = false;
+			}
+		}, 1000);
+	}
+
+	async #stopOutput(target: RemoteTarget, playbackId?: string) {
+		if (target.kind === 'mediabridge') {
+			if (playbackId) await api.mediaBridgeCommand('stop', undefined, playbackId, target.id);
+		} else if (target.kind === 'cast') {
+			const result = await api.castCommand({ receiver: target.id, command: 'stop' });
+			if (result.warning) throw new Error(result.warning);
+		} else await api.deviceCommand(target.id, { type: 'stop' });
+	}
+
+	async #switchMediaBridge(target: RemoteTarget | null) {
+		if (this.switchingBridge) return;
+		this.switchingBridge = true;
+		const previous = this.remote;
+		const track = this.current;
+		const autoplay = this.playing;
+		const position = this.time;
+		const playbackVersion = this.#queuePlaybackVersion;
+		let started = false;
+		let nextPlaybackId: string | undefined;
+		let nextStatus: MediaBridgeStatus | null = null;
+		const previousPlaybackId = this.#bridgePlaybackId;
+		try {
+			if (target?.kind === 'mediabridge') {
+				nextStatus = await api.mediaBridgeStatus(target.id);
+				if (!nextStatus.configured || !nextStatus.available) {
+					throw new Error(nextStatus.error || (nextStatus.configured ? 'MediaBridge is unavailable.' : 'MediaBridge is not configured.'));
+				}
+			}
+			if (target && track) {
+				started = true;
+				if (target.kind === 'mediabridge') {
+					nextPlaybackId = (await api.mediaBridgePlay({ trackId: track.id, position, autoplay }, target.id)).playbackId;
+				} else if (target.kind === 'cast') await api.castPlay({ receiver: target.id, trackId: track.id, position, paused: !autoplay });
+				else {
+					await api.deviceCommand(target.id, { type: 'load', trackId: track.id });
+					if (position > 0) await api.deviceCommand(target.id, { type: 'seek', position });
+					if (autoplay) await api.deviceCommand(target.id, { type: 'play' });
+				}
+			} else if (!target && track) {
+				await this.startLocal(position, autoplay);
+				if (autoplay && !this.playing) throw new Error(this.error || 'Could not start browser playback.');
+			}
+			if (playbackVersion !== this.#queuePlaybackVersion || previous !== this.remote) {
+				throw new Error('Playback changed while switching outputs. Try again.');
+			}
+			if (previous && (previous.kind !== 'mediabridge' || this.bridgeStatus?.available !== false)) {
+				try {
+					await this.#stopOutput(previous, previousPlaybackId);
+				} catch (error) {
+					// An edited or removed client may have lost ownership of the old playback ID.
+					if (previous.kind !== 'mediabridge' || !(error instanceof ApiError) ||
+						(error.status !== 404 && error.status !== 409)) throw error;
+				}
+			}
+			this.#nextAudio.clear();
+			if (target) this.#audio?.pause();
+			this.stopCastPolling();
+			this.remote = target;
+			this.#bridgePlaybackId = nextPlaybackId;
+			this.bridgeStatus = nextStatus;
+			this.playing = autoplay;
+			if (target?.kind === 'mediabridge') this.#startBridgePolling();
+			else if (target?.kind === 'cast') this.startCastPolling();
+		} catch (error) {
+			if (started && target) await this.#stopOutput(target, nextPlaybackId).catch(() => {});
+			else if (!target) this.#audio?.pause();
+			if (playbackVersion === this.#queuePlaybackVersion && previous === this.remote) this.playing = autoplay;
+			throw error;
+		} finally {
+			this.switchingBridge = false;
+		}
+	}
+
 	async setRemote(target: RemoteTarget | null) {
 		if ((target?.kind ?? null) === (this.remote?.kind ?? null) && (target?.id ?? '') === (this.remote?.id ?? '')) {
+			return;
+		}
+		if (target?.kind === 'mediabridge' || this.remote?.kind === 'mediabridge') {
+			await this.#switchMediaBridge(target);
 			return;
 		}
 		const wasPlaying = this.playing;
@@ -1016,7 +1301,21 @@ class PlayerStore {
 			}
 		};
 		window.addEventListener('keydown', handler);
-		return () => window.removeEventListener('keydown', handler);
+		const stopPrefetch = $effect.root(() => {
+			$effect(() => {
+				const upcoming = this.index >= 0
+					? this.queue[this.index + 1] ?? (this.repeat === 'all' ? this.queue[0] : undefined)
+					: undefined;
+				const eligible = this.playing && this.autoAdvance && !this.remote && this.repeat !== 'one' &&
+					upcoming && upcoming.id !== this.current?.id && nearTrackEnd(this.time, this.duration);
+				this.#nextAudio.warm(eligible ? streamUrlFor(upcoming) : null);
+			});
+		});
+		return () => {
+			window.removeEventListener('keydown', handler);
+			stopPrefetch();
+			this.#nextAudio.clear();
+		};
 	}
 
 	onEnded() {
@@ -1030,16 +1329,11 @@ class PlayerStore {
 			this.time = this.duration;
 			return;
 		}
-		if (this.index < this.queue.length - 1) {
-			void this.playAt(this.index + 1);
-			return;
+		if (this.queue.length) void this.next(false);
+		else {
+			this.playing = false;
+			this.time = this.duration;
 		}
-		if (this.repeat === 'all') {
-			void this.playAt(0);
-			return;
-		}
-		this.playing = false;
-		this.time = this.duration;
 	}
 
 	resetSession(trackId: number) {
@@ -1066,11 +1360,39 @@ class PlayerStore {
 	}
 
 	rememberLast(track: Track) {
+		this.#recentTrackIds = [track.id, ...this.#recentTrackIds.filter((id) => id !== track.id)]
+			.slice(0, AUTO_QUEUE_HISTORY_LIMIT);
 		this.lastTrack = track;
 		try {
 			localStorage.setItem(LAST_TRACK_KEY, JSON.stringify(track));
 		} catch {
 			/* ignore */
+		}
+	}
+
+	/**
+	 * Live-update metadata (title, artist, album, artwork, lyrics, etc.) for a track
+	 * across `current`, `queue`, `lastTrack`, and Media Session WITHOUT interrupting playback.
+	 */
+	updateTrackMetadata(updated: Track, { refreshLyrics = false } = {}) {
+		if (this.queue.some((item) => item.id === updated.id)) {
+			this.queue = this.queue.map((item) => (item.id === updated.id ? { ...item, ...updated } : item));
+		}
+		if (this.lastTrack?.id === updated.id) {
+			this.lastTrack = { ...this.lastTrack, ...updated };
+			try {
+				localStorage.setItem(LAST_TRACK_KEY, JSON.stringify(this.lastTrack));
+			} catch {
+				/* ignore */
+			}
+		}
+		if (this.current?.id === updated.id) {
+			const merged = { ...this.current, ...updated };
+			this.current = merged;
+			this.setMediaSession(merged);
+			if (refreshLyrics) {
+				void this.loadLyrics(merged.id);
+			}
 		}
 	}
 }

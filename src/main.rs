@@ -32,6 +32,7 @@ async fn main() -> anyhow::Result<()> {
     }
     scanner::spawn_watcher(state.clone());
     metadata::spawn_worker(state.clone());
+    hitori::audiomuse::spawn_worker(state.clone());
     tokio::spawn(hitori::romaji::backfill_search_romaji(state.clone()));
 
     let listener = tokio::net::TcpListener::bind(&bind).await?;

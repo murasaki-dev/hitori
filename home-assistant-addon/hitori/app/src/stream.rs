@@ -83,6 +83,15 @@ pub async fn stream_track(
     Query(q): Query<HashMap<String, String>>,
     headers: HeaderMap,
 ) -> ApiResult<Response> {
+    serve_track(&app, id, q.get("transcode").map(String::as_str), &headers).await
+}
+
+pub(crate) async fn serve_track(
+    app: &AppState,
+    id: i64,
+    transcode: Option<&str>,
+    headers: &HeaderMap,
+) -> ApiResult<Response> {
     let (rel, format): (String, String) = {
         let conn = app.db.lock().unwrap();
         conn.query_row("SELECT path, format FROM tracks WHERE id = ?1", [id], |r| Ok((r.get(0)?, r.get(1)?)))
@@ -93,16 +102,16 @@ pub async fn stream_track(
     };
     let ext = rel.rsplit_once('.').map(|(_, e)| e.to_string()).unwrap_or_default();
 
-    if let Some(t) = q.get("transcode") {
+    if let Some(t) = transcode {
         if t != "mp3" {
             return Err(ApiError::bad_request("Unsupported transcode target (use transcode=mp3)"));
         }
         // Local: the real file. SMB: a short-lived temp copy removed once ffmpeg exits.
-        let guard = app.storage.download_to_temp(&app, &rel, &ext).await.map_err(api_err)?;
+        let guard = app.storage.download_to_temp(app, &rel, &ext).await.map_err(api_err)?;
         return transcode_mp3(&app.cfg.ffmpeg_bin, guard);
     }
 
-    let source = app.storage.open_stream_reader(&app, &rel).await.map_err(api_err)?;
+    let source = app.storage.open_stream_reader(app, &rel).await.map_err(api_err)?;
     let len = source.len();
     let range = parse_range(headers.get(header::RANGE).and_then(|v| v.to_str().ok()), len);
     let mime = mime_for(&format);

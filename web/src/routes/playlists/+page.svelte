@@ -7,6 +7,7 @@
 	import { player } from '$lib/stores/player.svelte';
 	import { toast } from '$lib/stores/toast.svelte';
 	import { formatTime } from '$lib/format';
+	import AutomaticPlaylists from '$lib/components/AutomaticPlaylists.svelte';
 	import PlaylistCover from '$lib/components/PlaylistCover.svelte';
 	import PlaylistContextMenu from '$lib/components/PlaylistContextMenu.svelte';
 	import Modal from '$lib/components/Modal.svelte';
@@ -77,63 +78,68 @@
 
 <div class="pagetitle">
 	<h1>Playlists</h1>
-	<p>Hand-built collections for every mood, session, and late-night loop.</p>
+	<p>Explore mixes made for you in the background and your saved playlists.</p>
 </div>
 
-<div class="pageactions">
-	<button class="filled" type="button" onclick={() => (createOpen = true)}>
-		<Plus size={15} /> New playlist
-	</button>
-</div>
+<AutomaticPlaylists onSaved={() => void load()} />
 
-{#if loading}
-	<div class="loadingline">Loading playlists…</div>
-{:else if error}
-	<div class="notice" role="alert">{error}</div>
-{:else if !playlists.length}
-	<div class="emptystate">
-		<ListMusic size={24} />
-		<strong>No playlists yet</strong>
-		<span>Create your first playlist, then add tracks from anywhere in the library.</span>
+<section aria-labelledby="saved-playlists-heading">
+	<h2 id="saved-playlists-heading">Saved playlists</h2>
+	<div class="pageactions">
 		<button class="filled" type="button" onclick={() => (createOpen = true)}>
-			<Plus size={14} /> New playlist
+			<Plus size={15} /> New playlist
 		</button>
 	</div>
-{:else}
-	<div class="cardgrid" style="--library-card-width:180px">
-		{#each playlists as playlist (playlist.id)}
-			<article class="librarycard playlistcard" oncontextmenu={(event) => openMenu(event, playlist)}>
-				<div class="coverwrap">
-					<PlaylistCover
-						coverUrl={playlist.coverUrl}
-						previews={playlist.previewArtworks}
-						alt={`${playlist.name} cover`}
-					/>
-					<button
-						class="coveropen"
-						type="button"
-						aria-label={`Open ${playlist.name}`}
-						onclick={() => goto(`/playlists/${playlist.id}`)}
-					></button>
-					<button
-						class="quickplay"
-						type="button"
-						aria-label={`Play ${playlist.name}`}
-						onclick={() => playPlaylist(playlist)}
-					>
-						<Play size={14} />
-					</button>
-				</div>
-				<strong>{playlist.name}</strong>
-				<div class="cardmeta">
-					<span>{playlist.trackCount} tracks</span>
-					<span class="dot">·</span>
-					<span class="tabular">{formatTime(playlist.durationSecs)}</span>
-				</div>
-			</article>
-		{/each}
-	</div>
-{/if}
+
+	{#if loading}
+		<div class="loadingline">Loading playlists…</div>
+	{:else if error}
+		<div class="notice" role="alert">{error}</div>
+	{:else if !playlists.length}
+		<div class="emptystate">
+			<ListMusic size={24} />
+			<strong>No saved playlists yet</strong>
+			<span>Create your first playlist, then add tracks from anywhere in the library.</span>
+			<button class="filled" type="button" onclick={() => (createOpen = true)}>
+				<Plus size={14} /> New playlist
+			</button>
+		</div>
+	{:else}
+		<div class="cardgrid" style="--library-card-width:180px">
+			{#each playlists as playlist (playlist.id)}
+				<article class="librarycard playlistcard" oncontextmenu={(event) => openMenu(event, playlist)}>
+					<div class="coverwrap">
+						<PlaylistCover
+							coverUrl={playlist.coverUrl}
+							previews={playlist.previewArtworks}
+							alt={`${playlist.name} cover`}
+						/>
+						<button
+							class="coveropen"
+							type="button"
+							aria-label={`Open ${playlist.name}`}
+							onclick={() => goto(`/playlists/${playlist.id}`)}
+						></button>
+						<button
+							class="quickplay"
+							type="button"
+							aria-label={`Play ${playlist.name}`}
+							onclick={() => playPlaylist(playlist)}
+						>
+							<Play size={14} />
+						</button>
+					</div>
+					<strong>{playlist.name}</strong>
+					<div class="cardmeta">
+						<span>{playlist.trackCount} tracks</span>
+						<span class="dot">·</span>
+						<span class="tabular">{formatTime(playlist.durationSecs)}</span>
+					</div>
+				</article>
+			{/each}
+		</div>
+	{/if}
+</section>
 
 {#if contextMenu}
 	<PlaylistContextMenu

@@ -6,9 +6,9 @@ use crate::{
 use axum::{
     body::Bytes,
     extract::{FromRequest, Multipart, Path, Request, State},
-    http::{header, HeaderValue, StatusCode},
+    http::{header, HeaderMap, HeaderValue, Method, StatusCode},
     response::{IntoResponse, Response},
-    Json,
+    Extension, Json,
 };
 use serde_json::{json, Map, Value};
 
@@ -252,37 +252,72 @@ fn valid_upload_name(name: &str) -> bool {
 }
 
 pub async fn serve_upload(State(app): State<AppState>, Path(name): Path<String>) -> ApiResult<Response> {
-    if !valid_upload_name(&name) {
+    upload_response(&app, &name, None).await
+}
+
+pub(crate) async fn serve_session_upload(
+    State(app): State<AppState>,
+    Path(name): Path<String>,
+    method: Method,
+    headers: HeaderMap,
+    session: Option<Extension<crate::auth::SessionImage>>,
+) -> ApiResult<Response> {
+    upload_response(&app, &name, session.map(|_| (&method, &headers))).await
+}
+
+async fn upload_response(
+    app: &AppState,
+    name: &str,
+    conditional: Option<(&Method, &HeaderMap)>,
+) -> ApiResult<Response> {
+    if !valid_upload_name(name) {
         return Err(ApiError::not_found("Upload not found"));
     }
-    let bytes = tokio::fs::read(app.cfg.uploads_dir().join(&name)).await?;
+    let bytes = Bytes::from(tokio::fs::read(app.cfg.uploads_dir().join(name)).await?);
     let ext = name.rsplit('.').next().unwrap_or("");
-    Ok((
-        [
-            (header::CONTENT_TYPE, mime_for_image(ext)),
-            (header::CACHE_CONTROL, "public, max-age=31536000, immutable"),
-            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
-        ],
-        bytes,
-    )
-        .into_response())
+    Ok(image_response(bytes, ext, conditional))
 }
 
 pub async fn serve_artwork(State(app): State<AppState>, Path(name): Path<String>) -> ApiResult<Response> {
+    artwork_response(&app, &name, None).await
+}
+
+pub(crate) async fn serve_session_artwork(
+    State(app): State<AppState>,
+    Path(name): Path<String>,
+    method: Method,
+    headers: HeaderMap,
+    session: Option<Extension<crate::auth::SessionImage>>,
+) -> ApiResult<Response> {
+    artwork_response(&app, &name, session.map(|_| (&method, &headers))).await
+}
+
+async fn artwork_response(
+    app: &AppState,
+    name: &str,
+    conditional: Option<(&Method, &HeaderMap)>,
+) -> ApiResult<Response> {
     let Some((sha, ext)) = name.rsplit_once('.') else {
         return Err(ApiError::not_found("Artwork not found"));
     };
     if sha.len() != 64 || !sha.chars().all(|c| c.is_ascii_hexdigit()) || !["png", "jpg", "gif", "webp"].contains(&ext) {
         return Err(ApiError::not_found("Artwork not found"));
     }
-    let bytes = tokio::fs::read(app.cfg.artwork_dir().join(&name)).await?;
-    Ok((
-        [
-            (header::CONTENT_TYPE, mime_for_image(ext)),
-            (header::CACHE_CONTROL, "public, max-age=31536000, immutable"),
-            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
-        ],
-        bytes,
-    )
-        .into_response())
+    let bytes = Bytes::from(tokio::fs::read(app.cfg.artwork_dir().join(name)).await?);
+    Ok(image_response(bytes, ext, conditional))
+}
+
+fn image_response(bytes: Bytes, ext: &str, conditional: Option<(&Method, &HeaderMap)>) -> Response {
+    let mime = mime_for_image(ext);
+    let mut response = if let Some((method, headers)) = conditional {
+        use sha2::{Digest, Sha256};
+        let etag = crate::api::content_etag(Sha256::digest(&bytes).into());
+        let mut response = crate::api::cached_bytes(method, headers, mime, "private, no-cache", Some(etag), bytes);
+        response.headers_mut().insert(header::VARY, HeaderValue::from_static("Cookie, Authorization, Sec-Fetch-Site"));
+        response
+    } else {
+        ([(header::CONTENT_TYPE, mime), (header::CACHE_CONTROL, "private, no-store")], bytes).into_response()
+    };
+    response.headers_mut().insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    response
 }

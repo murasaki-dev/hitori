@@ -1765,6 +1765,11 @@ pub async fn web_search_handler(
         .map(|s| s.trim())
         .filter(|s| !s.is_empty())
         .ok_or_else(|| ApiError::bad_request("Provide non-empty search query 'q'"))?;
+    if let Some(link) = exact_track_link(query_str)? {
+        let source = link.source;
+        let result = lookup_exact_track(link).await?;
+        return Ok(Json(json!({"query": query_str, "sourcesUsed": [source], "warnings": [], "results": [result]})));
+    }
     if query_str.chars().count() > 160 || query_str.chars().any(char::is_control) {
         return Err(ApiError::bad_request("Query must be 1-160 printable characters"));
     }
@@ -2076,3 +2081,352 @@ mod tests {
         assert_eq!(parsed[0].track_count, Some(14));
     }
 }
+
+#[derive(Debug, Clone)]
+struct ExactTrackLink {
+    source: &'static str,
+    url: String,
+    short: bool,
+}
+
+fn provider_host(host: &str) -> Option<&'static str> {
+    match host {
+        "youtube.com" | "www.youtube.com" | "m.youtube.com" | "music.youtube.com" | "youtu.be" => Some("youtube"),
+        "open.spotify.com" | "play.spotify.com" | "spotify.link" | "spotify.app.link" => Some("spotify"),
+        "soundcloud.com" | "www.soundcloud.com" | "m.soundcloud.com" | "on.soundcloud.com" => Some("soundcloud"),
+        _ => None,
+    }
+}
+
+fn safe_provider_url(url: &reqwest::Url, source: &str) -> bool {
+    matches!(url.scheme(), "https" | "http") && url.username().is_empty()
+        && url.password().is_none() && url.port().is_none()
+        && url.host_str().and_then(provider_host) == Some(source)
+}
+
+fn exact_track_link(raw: &str) -> ApiResult<Option<ExactTrackLink>> {
+    use crate::downloads::{validate_youtube_url, validate_spotify_track_url};
+    let normalized;
+    let raw = if let Some(id) = raw.strip_prefix("spotify:track:") {
+        if !valid_spotify_id(id) { return Err(ApiError::bad_request("Invalid Spotify track ID")); }
+        normalized = format!("https://open.spotify.com/track/{id}");
+        normalized.as_str()
+    } else if ["www.youtube.com/", "youtube.com/", "youtu.be/", "music.youtube.com/", "m.youtube.com/", "open.spotify.com/", "spotify.link/", "spotify.app.link/", "soundcloud.com/", "on.soundcloud.com/"].iter().any(|prefix| raw.starts_with(prefix)) {
+        normalized = format!("https://{raw}");
+        normalized.as_str()
+    } else { raw };
+    let Ok(url) = reqwest::Url::parse(raw) else { return Ok(None); };
+    let Some(source) = url.host_str().and_then(provider_host) else { return Ok(None); };
+    if raw.len() > 4096 || raw.chars().any(char::is_control) || !safe_provider_url(&url, source) {
+        return Err(ApiError::bad_request("Invalid provider URL: use a public HTTP(S) share link without credentials or custom ports"));
+    }
+    let short = matches!(url.host_str(), Some("spotify.link" | "spotify.app.link" | "on.soundcloud.com"));
+    if short {
+        let path = url.path().trim_matches('/');
+        if path.is_empty() || path.len() > 128 || !path.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
+            return Err(ApiError::bad_request("Invalid provider short link"));
+        }
+        let mut clean = url.clone();
+        clean.set_scheme("https").ok();
+        clean.set_fragment(None);
+        return Ok(Some(ExactTrackLink { source, url: clean.into(), short: true }));
+    }
+    let canonical = match source {
+        "youtube" => validate_youtube_url(raw),
+        "spotify" => validate_spotify_track_url(raw),
+        "soundcloud" => validate_soundcloud_url(raw),
+        _ => None,
+    };
+    if let Some(url) = canonical {
+        return Ok(Some(ExactTrackLink { source, url, short: false }));
+    }
+    // Playlist-only links retain the existing playlist/text search behavior.
+    if crate::downloads::parse_playlist_url(raw).is_ok() { return Ok(None); }
+    Err(ApiError::bad_request("This provider URL is not a supported track or playlist link"))
+}
+
+fn exact_error(message: &str) -> ApiError {
+    ApiError::new(axum::http::StatusCode::BAD_GATEWAY, message)
+}
+
+async fn exact_response(client: &reqwest::Client, url: reqwest::Url) -> ApiResult<Vec<u8>> {
+    let response = client.get(url).send().await.map_err(|_| exact_error("Exact track metadata could not be reached"))?;
+    exact_body(response).await
+}
+
+async fn exact_body(mut response: reqwest::Response) -> ApiResult<Vec<u8>> {
+    if !response.status().is_success() {
+        return Err(exact_error(&format!("Exact track metadata returned HTTP {}. The track may be private, unavailable, or restricted", response.status().as_u16())));
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|_| exact_error("Could not read exact track metadata"))? {
+        if chunk.len() > 2 * 1024 * 1024 - bytes.len() { return Err(exact_error("Exact track metadata exceeded size limit")); }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
+}
+
+// Spotify's Branch landing page identifies its exact web destination in this
+// designated action. Do not execute scripts or pick arbitrary/recommended links.
+fn spotify_share_destination(html: &str) -> ApiResult<ExactTrackLink> {
+    let mut destination: Option<ExactTrackLink> = None;
+    for anchor in html.split("<a ").skip(1) {
+        let Some((tag, _)) = anchor.split_once('>') else { continue; };
+        if !tag.contains("class=\"secondary-action\"") { continue; }
+        let Some(raw) = tag.split_once("href=\"").and_then(|(_, rest)| rest.split_once('"').map(|(url, _)| url)) else { continue; };
+        let raw = raw.replace("&amp;", "&");
+        let url = reqwest::Url::parse(&raw).map_err(|_| exact_error("Invalid Spotify share destination"))?;
+        if !safe_provider_url(&url, "spotify") || url.host_str() != Some("open.spotify.com") {
+            return Err(exact_error("Unsafe Spotify share destination"));
+        }
+        let candidate = exact_track_link(url.as_str())?.filter(|link| link.source == "spotify" && !link.short)
+            .ok_or_else(|| exact_error("Spotify share link does not identify a track"))?;
+        if destination.as_ref().is_some_and(|old| old.url != candidate.url) {
+            return Err(exact_error("Ambiguous Spotify share destination"));
+        }
+        destination = Some(candidate);
+    }
+    destination.ok_or_else(|| exact_error("Spotify share page has no exact track destination"))
+}
+async fn resolve_short_track(client: &reqwest::Client, mut link: ExactTrackLink) -> ApiResult<ExactTrackLink> {
+    for _ in 0..4 {
+        if !link.short { return Ok(link); }
+        let url = reqwest::Url::parse(&link.url).map_err(|_| exact_error("Invalid provider short link"))?;
+        let response = client.get(url.clone()).send().await.map_err(|_| exact_error("Provider short link could not be reached"))?;
+        if response.status().is_success() && link.source == "spotify" {
+            let bytes = exact_body(response).await?;
+            let html = std::str::from_utf8(&bytes).map_err(|_| exact_error("Invalid Spotify share page encoding"))?;
+            return spotify_share_destination(html);
+        }
+        if !response.status().is_redirection() { return Err(exact_error("Provider short link did not redirect to a track")); }
+        let target = response.headers().get(reqwest::header::LOCATION).and_then(|v| v.to_str().ok())
+            .and_then(|location| url.join(location).ok()).ok_or_else(|| exact_error("Invalid provider short-link redirect"))?;
+        if !safe_provider_url(&target, link.source) { return Err(exact_error("Provider short link redirected outside the allowed provider")); }
+        link = exact_track_link(target.as_str())?.filter(|next| next.source == link.source)
+            .ok_or_else(|| exact_error("Provider short link does not identify a track"))?;
+    }
+    if link.short { Err(exact_error("Too many provider short-link redirects")) } else { Ok(link) }
+}
+
+fn exact_result(link: &ExactTrackLink, metadata: &Value) -> ApiResult<WebSearchResult> {
+    let text = |key: &str| metadata[key].as_str().map(str::trim).filter(|s| !s.is_empty());
+    let title = text("title").ok_or_else(|| exact_error("Exact track metadata has no title"))?;
+    let artist = text("author_name").ok_or_else(|| exact_error("Exact track metadata has no artist or channel"))?;
+    let title = if link.source == "soundcloud" { title.strip_suffix(&format!(" by {artist}")).unwrap_or(title) } else { title };
+    let parsed = reqwest::Url::parse(&link.url).map_err(|_| exact_error("Invalid canonical track URL"))?;
+    let id = match link.source {
+        "youtube" => parsed.query_pairs().find(|(k, _)| k == "v").map(|(_, v)| v.into_owned()).unwrap_or_default(),
+        "spotify" => parsed.path().rsplit('/').next().unwrap_or_default().into(),
+        _ => format!("soundcloud.com{}", parsed.path()),
+    };
+    Ok(WebSearchResult { source: link.source.into(), id, url: link.url.clone(), title: title.into(), artist: artist.into(), album: None,
+        duration_secs: None, thumbnail_url: text("thumbnail_url").filter(|raw| reqwest::Url::parse(raw).is_ok_and(|u| u.scheme() == "https" && u.username().is_empty() && u.password().is_none())).map(str::to_owned),
+        published: None, downloader: if link.source == "spotify" { "spotdl" } else { "yt-dlp" }.into(), explicit: None, kind: "track".into(), track_count: None })
+}
+
+fn exact_spotify_result(link: &ExactTrackLink, html: &str) -> ApiResult<WebSearchResult> {
+    let data = crate::downloads::extract_next_data_script(html).ok_or_else(|| exact_error("Spotify track embed metadata is unavailable"))?;
+    let value: Value = serde_json::from_str(data).map_err(|_| exact_error("Invalid Spotify track embed metadata"))?;
+    let entity = value.pointer("/props/pageProps/state/data/entity").ok_or_else(|| exact_error("Spotify track entity is unavailable"))?;
+    let id = link.url.rsplit('/').next().unwrap_or_default();
+    if entity["uri"].as_str() != Some(format!("spotify:track:{id}").as_str()) || entity["type"] != "track" {
+        return Err(exact_error("Spotify metadata did not match the requested track"));
+    }
+    let artists = entity["artists"].as_array().map(|a| a.iter().filter_map(|a| a["name"].as_str()).collect::<Vec<_>>().join(", ")).unwrap_or_default();
+    if artists.trim().is_empty() { return Err(exact_error("Spotify track metadata has no artist")); }
+    let thumbnail = entity.pointer("/visualIdentity/image/0/url").or_else(|| entity.pointer("/coverArt/sources/0/url")).cloned().unwrap_or(Value::Null);
+    let mut result = exact_result(link, &json!({"title": entity["name"], "author_name": artists, "thumbnail_url": thumbnail}))?;
+    result.duration_secs = entity["duration"].as_f64().filter(|v| v.is_finite() && *v >= 0.0).map(|v| v / 1000.0);
+    result.explicit = entity["isExplicit"].as_bool();
+    result.published = entity.pointer("/releaseDate/isoString").and_then(Value::as_str).map(str::to_owned);
+    Ok(result)
+}
+
+async fn lookup_exact_track(link: ExactTrackLink) -> ApiResult<WebSearchResult> {
+    let client = reqwest::Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(4)).timeout(Duration::from_secs(10))
+        .user_agent("Mozilla/5.0 Hitori exact track metadata").build().map_err(|_| ApiError::internal("Could not initialize metadata client"))?;
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let link = resolve_short_track(&client, link).await?;
+        if link.source == "spotify" {
+            let id = link.url.rsplit('/').next().unwrap_or_default();
+            let url = reqwest::Url::parse(&format!("https://open.spotify.com/embed/track/{id}")).unwrap();
+            let bytes = exact_response(&client, url).await?;
+            let html = std::str::from_utf8(&bytes).map_err(|_| exact_error("Invalid Spotify embed encoding"))?;
+            return exact_spotify_result(&link, html);
+        }
+        let endpoint = if link.source == "youtube" { "https://www.youtube.com/oembed" } else { "https://soundcloud.com/oembed" };
+        let url = reqwest::Url::parse_with_params(endpoint, &[("url", link.url.as_str()), ("format", "json")]).unwrap();
+        let bytes = exact_response(&client, url).await?;
+        let metadata = serde_json::from_slice(&bytes).map_err(|_| exact_error("Invalid exact track metadata JSON"))?;
+        exact_result(&link, &metadata)
+    }).await.map_err(|_| exact_error("Exact track lookup timed out"))?
+}
+
+
+#[cfg(test)]
+mod exact_track_tests {
+    use super::*;
+
+    #[test]
+    fn exact_track_urls_are_canonical_and_video_wins() {
+        let cases = [
+            ("https://youtu.be/dQw4w9WgXcQ?si=share&list=PL123456789012", "youtube", "https://www.youtube.com/watch?v=dQw4w9WgXcQ"),
+            ("https://music.youtube.com/watch?v=dQw4w9WgXcQ&list=PL123456789012", "youtube", "https://www.youtube.com/watch?v=dQw4w9WgXcQ"),
+            ("youtube.com/shorts/dQw4w9WgXcQ", "youtube", "https://www.youtube.com/watch?v=dQw4w9WgXcQ"),
+            ("https://m.youtube.com/live/dQw4w9WgXcQ?feature=share", "youtube", "https://www.youtube.com/watch?v=dQw4w9WgXcQ"),
+            ("https://www.youtube.com/embed/dQw4w9WgXcQ", "youtube", "https://www.youtube.com/watch?v=dQw4w9WgXcQ"),
+            ("https://open.spotify.com/intl-fr/track/4uLU6hMCjMI75M1A2tKUQC?si=share", "spotify", "https://open.spotify.com/track/4uLU6hMCjMI75M1A2tKUQC"),
+            ("spotify:track:4uLU6hMCjMI75M1A2tKUQC", "spotify", "https://open.spotify.com/track/4uLU6hMCjMI75M1A2tKUQC"),
+            ("https://m.soundcloud.com/forss/flickermood?in=forss/sets/a&si=share", "soundcloud", "https://soundcloud.com/forss/flickermood"),
+            ("https://soundcloud.com/artist/private-track/s-secret?si=share", "soundcloud", "https://soundcloud.com/artist/private-track/s-secret"),
+        ];
+        for (raw, source, url) in cases {
+            let link = exact_track_link(raw).unwrap().unwrap();
+            assert_eq!(link.source, source, "{raw}");
+            assert_eq!(link.url, url, "{raw}");
+            assert!(!link.short);
+        }
+        for raw in ["https://spotify.link/abc123", "https://on.soundcloud.com/abc123"] {
+            assert!(exact_track_link(raw).unwrap().unwrap().short);
+        }
+        let long = format!("https://youtu.be/dQw4w9WgXcQ?si={}", "a".repeat(200));
+        assert!(exact_track_link(&long).unwrap().is_some());
+    }
+
+    #[test]
+    fn exact_track_preserves_text_and_playlist_queries_and_rejects_unsafe_links() {
+        for raw in ["Daft Punk Get Lucky", "https://www.youtube.com/playlist?list=PL123456789012", "https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M", "https://soundcloud.com/artist/sets/playlist"] {
+            assert!(exact_track_link(raw).unwrap().is_none(), "{raw}");
+        }
+        for raw in ["https://user:secret@youtube.com/watch?v=dQw4w9WgXcQ", "https://youtube.com:444/watch?v=dQw4w9WgXcQ", "ftp://youtube.com/watch?v=dQw4w9WgXcQ", "https://soundcloud.com/search/sounds?q=music", "https://open.spotify.com/artist/4uLU6hMCjMI75M1A2tKUQC", "https://spotify.link/../redirect/path", "https://youtube.com/watch?v=invalid"] {
+            assert!(exact_track_link(raw).is_err(), "{raw}");
+        }
+        for raw in ["http://127.0.0.1/track", "http://youtube.com.evil.example/watch?v=dQw4w9WgXcQ", "https://youtube.com@evil.example/video", "https://open.spotify.com/track/4uLU6hMCjMI75M1A2tKUQC"] {
+            let url = reqwest::Url::parse(raw).unwrap();
+            assert!(!safe_provider_url(&url, "youtube"), "{raw}");
+        }
+        assert!(!safe_provider_url(&reqwest::Url::parse("https://soundcloud.com/artist/track").unwrap(), "spotify"));
+    }
+
+    #[test]
+    fn exact_track_metadata_is_portable_and_identity_checked() {
+        let youtube = exact_track_link("https://youtu.be/dQw4w9WgXcQ").unwrap().unwrap();
+        let result = exact_result(&youtube, &json!({"title":"Exact video", "author_name":"Channel", "thumbnail_url":"https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg"})).unwrap();
+        assert_eq!(result.id, "dQw4w9WgXcQ");
+        assert_eq!(result.downloader, "yt-dlp");
+        assert_eq!(result.title, "Exact video");
+        assert!(exact_result(&youtube, &json!({"title":"No author"})).is_err());
+        let sc = exact_track_link("https://soundcloud.com/forss/flickermood").unwrap().unwrap();
+        let result = exact_result(&sc, &json!({"title":"Flickermood by Forss", "author_name":"Forss"})).unwrap();
+        assert_eq!(result.title, "Flickermood");
+        assert_eq!(result.artist, "Forss");
+        assert_eq!(result.id, "soundcloud.com/forss/flickermood");
+        let spotify = exact_track_link("spotify:track:4uLU6hMCjMI75M1A2tKUQC").unwrap().unwrap();
+        let data = json!({"props":{"pageProps":{"state":{"data":{"entity":{
+            "type":"track", "uri":"spotify:track:4uLU6hMCjMI75M1A2tKUQC", "name":"Exact song", "artists":[{"name":"Artist One"},{"name":"Artist Two"}], "duration":213573, "isExplicit":false,
+            "visualIdentity":{"image":[{"url":"https://image-cdn-ak.spotifycdn.com/image/cover"}]}
+        }}}}}});
+        let html = format!("<script id=\"__NEXT_DATA__\">{data}</script>");
+        let result = exact_spotify_result(&spotify, &html).unwrap();
+        assert_eq!(result.id, "4uLU6hMCjMI75M1A2tKUQC");
+        assert_eq!(result.artist, "Artist One, Artist Two");
+        assert_eq!(result.duration_secs, Some(213.573));
+        assert_eq!(result.downloader, "spotdl");
+        assert_eq!(result.kind, "track");
+        assert!(exact_spotify_result(&spotify, &html.replace("spotify:track:4uLU6hMCjMI75M1A2tKUQC", "spotify:track:other")).is_err());
+        assert!(exact_spotify_result(&spotify, "<html>not available</html>").is_err());
+    }
+
+    #[tokio::test]
+    async fn exact_track_transport_rejects_redirect_http_and_oversize() {
+        use axum::{Router, routing::get};
+        let router = Router::new()
+            .route("/redirect", get(|| async { axum::response::Redirect::temporary("http://127.0.0.1/private") }))
+            .route("/missing", get(|| async { axum::http::StatusCode::NOT_FOUND }))
+            .route("/big", get(|| async { "x".repeat(2 * 1024 * 1024 + 1) }))
+            .route("/ok", get(|| async { Json(json!({"title":"Exact", "author_name":"Artist"})) }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let client = reqwest::Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none()).timeout(Duration::from_secs(2)).build().unwrap();
+        for path in ["redirect", "missing", "big"] {
+            assert!(exact_response(&client, reqwest::Url::parse(&format!("{origin}/{path}")).unwrap()).await.is_err());
+        }
+        let bytes = exact_response(&client, reqwest::Url::parse(&format!("{origin}/ok")).unwrap()).await.unwrap();
+        let metadata: Value = serde_json::from_slice(&bytes).unwrap();
+        let link = exact_track_link("https://youtu.be/dQw4w9WgXcQ").unwrap().unwrap();
+        assert_eq!(exact_result(&link, &metadata).unwrap().title, "Exact");
+        server.abort();
+    }
+
+    #[tokio::test]
+    #[ignore = "live provider network smoke test"]
+    async fn exact_track_live_handler_ignores_filters_and_text_length() {
+        let root = tempfile::tempdir().unwrap();
+        let cfg = Config::for_paths(root.path().join("data"), root.path().join("music"));
+        let app = AppState::new(std::sync::Arc::new(Mutex::new(crate::db::open_memory().unwrap())), cfg);
+        for (raw, source) in [
+            (format!("https://youtu.be/dQw4w9WgXcQ?si={}", "a".repeat(200)), "youtube"),
+            ("https://open.spotify.com/track/4uLU6hMCjMI75M1A2tKUQC".into(), "spotify"),
+            ("https://soundcloud.com/forss/flickermood".into(), "soundcloud"),
+        ] {
+            let query = HashMap::from([("q".into(),raw), ("sources".into(), "unselected".into()), ("type".into(), "playlists".into())]);
+            let result = web_search_handler(State(app.clone()), Query(query)).await.unwrap().0;
+            assert_eq!(result["sourcesUsed"], json!([source]));
+            assert_eq!(result["results"].as_array().unwrap().len(), 1);
+            assert_eq!(result["results"][0]["source"], source);
+            assert_eq!(result["results"][0]["kind"], "track");
+            assert!(!result["results"][0]["title"].as_str().unwrap().is_empty());
+            assert!(result["warnings"].as_array().unwrap().is_empty());
+        }
+        assert!(app.web_search_cache.lock().unwrap().is_empty());
+    }
+    #[tokio::test]
+    #[ignore = "live public short-link and share-variant smoke test"]
+    async fn exact_track_live_short_links_keep_identity() {
+        for (raw, source, url, title, artist) in [
+            ("https://spotify.link/2Po6w4iLQWb", "spotify", "https://open.spotify.com/track/7MXVkk9YMctZqd1Srtv4MB", "Starboy", "The Weeknd"),
+            ("https://on.soundcloud.com/X4X7zUCHRWRVoe429", "soundcloud", "https://soundcloud.com/theavamia/break", "BREAK", "Ava Mia"),
+            ("https://m.soundcloud.com/forss/flickermood?in=forss/sets/example&si=share&utm_source=clipboard", "soundcloud", "https://soundcloud.com/forss/flickermood", "Flickermood", "Forss"),
+            ("https://www.soundcloud.com/forss/flickermood?utm_campaign=social_sharing", "soundcloud", "https://soundcloud.com/forss/flickermood", "Flickermood", "Forss"),
+        ] {
+            let result = lookup_exact_track(exact_track_link(raw).unwrap().unwrap()).await.unwrap();
+            assert_eq!(result.source, source);
+            assert_eq!(result.url, url);
+            assert_eq!(result.title, title);
+            assert!(result.artist.contains(artist));
+            assert_eq!(result.downloader, if source == "spotify" { "spotdl" } else { "yt-dlp" });
+        }
+    }
+
+    #[test]
+    fn exact_track_url_size_limit_is_separate_from_text_limit() {
+        let base = "https://youtu.be/dQw4w9WgXcQ?si=";
+        let accepted = format!("{base}{}", "a".repeat(4096 - base.len()));
+        assert!(exact_track_link(&accepted).unwrap().is_some());
+        assert!(exact_track_link(&(accepted + "a")).is_err());
+        for raw in [
+            "https://www.soundcloud.com/forss/flickermood?si=share&utm_medium=text",
+            "https://m.soundcloud.com/forss/flickermood?in=forss/sets/example",
+            "https://soundcloud.com/forss/flickermood/",
+        ] {
+            assert_eq!(exact_track_link(raw).unwrap().unwrap().url, "https://soundcloud.com/forss/flickermood");
+        }
+    }    #[test]
+    fn exact_track_spotify_share_page_requires_designated_unique_track() {
+        let page = r#"<a href="https://open.spotify.com/track/4uLU6hMCjMI75M1A2tKUQC">Recommendation</a><a class="secondary-action" href="https://open.spotify.com/track/7MXVkk9YMctZqd1Srtv4MB?si=share&amp;nd=1">Open in browser</a>"#;
+        let result = spotify_share_destination(page).unwrap();
+        assert_eq!(result.url, "https://open.spotify.com/track/7MXVkk9YMctZqd1Srtv4MB");
+        for bad in [
+            r#"<script>location='https://open.spotify.com/track/7MXVkk9YMctZqd1Srtv4MB'</script>"#,
+            r#"<a href="https://open.spotify.com/track/7MXVkk9YMctZqd1Srtv4MB">Unrelated</a>"#,
+            r#"<a class="secondary-action" href="https://evil.example/track/7MXVkk9YMctZqd1Srtv4MB">Open</a>"#,
+            r#"<a class="secondary-action" href="https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M">Open</a>"#,
+        ] {
+            assert!(spotify_share_destination(bad).is_err());
+        }
+        let conflicting = format!("{page}<a class=\"secondary-action\" href=\"https://open.spotify.com/track/4uLU6hMCjMI75M1A2tKUQC\">Other</a>");
+        assert!(spotify_share_destination(&conflicting).is_err());
+        assert_eq!(exact_track_link("https://spotify.app.link/2Po6w4iLQWb").unwrap().unwrap().source, "spotify");
+    }}

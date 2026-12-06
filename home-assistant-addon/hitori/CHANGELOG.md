@@ -1,5 +1,81 @@
 # Changelog
 
+## 0.3.2
+
+- Fix Docker build failure caused by an unsupported `--prefer-binary` flag passed to `uv pip install`.
+- Disable AudioMuse-AI's Whisper/GTE lyrics models (`LYRICS_ENABLED=false`, since Hitori handles lyrics natively) and trim ~900 MB of unused model files from the image for smaller size and faster analysis.
+
+## 0.3.1
+
+- Fix embedded PostgreSQL startup permission error by writing `postgres.log` inside `/data/audiomuse-pg/` and make embedded AudioMuse-AI startup non-fatal so Hitori always boots cleanly.
+- Optimize Docker image layer caching (pre-compiled Rust dependency layer, `--prefer-binary` for AudioMuse-AI Python packages, and stable layer ordering) so rebuilds are dramatically faster.
+- Add a Match button directly to the Now Playing bar and expanded player sheet; applying a match now live-updates title, artist, album, artwork, queue entry, Media Session, and synced lyrics without interrupting playback.
+
+## 0.3.0
+
+- Bundle AudioMuse-AI and an embedded PostgreSQL 15 database inside the Hitori add-on container (`audiomuse_enabled: true` by default) with automatic local catalog wiring and background sonic analysis.
+- Generate automatic playlists (Made For You, Because you listen to…, mood mixes, top genre mixes, era essentials, and Rediscover) and song recommendations in the background and display them as Netflix-style rows on the Overview page and in Playlists.
+- Add Spotify Wrapped-style Stats with Top Genres, Eras/Decades, AudioMuse sound vibes, listening streaks, Sound Persona, and an interactive Wrapped Story card deck.
+
+## 0.2.8
+
+- Clarify that an automatic mix is not saved until you choose Save as playlist, and link the playlist after saving.
+- Associate automatic-playlist filter validation with every criteria field so screen readers announce the error on the focused input.
+
+## 0.2.7
+
+- Optional AudioMuse-AI automatic playlists: generate recommendations from listening history or a mood, preview temporary mixes, and save them as ordered playlists.
+- Add a read-only AudioMuse catalog for indexed local and SMB tracks, protected by a separate catalog token, with original-audio streaming for analysis.
+- Document `audiomuse_url`, `audiomuse_api_token`, `audiomuse_catalog_token`, and `audiomuse_server`, including the Navidrome API-key source setup.
+
+## 0.2.6
+
+- Add MediaBridge as an optional playback output.
+- Prebuffer the next queued song in the browser player and listening rooms.
+- Play only the selected song when clicked in the Dashboard or Library.
+- Retry transient MusicBrainz failures during matching and lookup.
+- Match more tracks in Library search and page beyond 5,000 results.
+- Reuse unchanged artwork, uploaded images, and static assets from the browser cache.
+
+## 0.2.5
+
+- Fix Hitori Cookie Sync on authenticated instances: the extension's pairing token is accepted only on the cookie endpoints, so cross-site cookie sync works again.
+- Expired or rotated YouTube cookies now return a clear re-sync message instead of raw downloader warnings.
+
+## 0.2.4
+
+- DJs can Queue or Play now from the library Request results and from Discover; Discover supports Download only, Download & queue, and Download & play.
+- DJs get a server-synced seek timeline in the guest room.
+- Every guest can switch the queue card between Queue and Lyrics, with synced-line highlighting.
+
+## 0.2.3
+
+- Guest room uses a full-width two-column layout: the shared queue stays visible while library requests and DJ Discover sit in a side rail.
+- Use the host's Settings wallpaper as the guest-room background with a dark scrim; track art stays in the now-playing card.
+- Every guest gets a persisted local volume slider and mute control.
+- Promoted DJs can search Discover (YouTube/Spotify/SoundCloud) and download songs directly to the host library. This replaces the 0.2.2 queue-file download.
+- Removed the saved-room background picker; the guest background now comes from Settings.
+- Discover search allows longer Obscura searches and surfaces server errors.
+
+## 0.2.2
+
+- Hosts can promote guests to DJ; DJs can play/pause, skip, jump to a queue track, and reorder the shared queue.
+- DJs can download tracks already in the shared queue, with queue-only permission enforcement.
+- Guests see a sync-delay chip, can dismiss search results with Clear/Escape, and get clearer role, queue, and host-file error feedback.
+
+## 0.2.1
+
+- Save listening rooms with a managed background, guest-only artwork, library requests, host moderation, and a published queue that survives room reopens.
+- Guest room: force a consistent dark theme, use contrast-safe artwork-derived accent text, show a visible invalid-name state, compact Request actions, focus-managed moderation confirms, and 320px-safe request rows.
+
+## 0.2.0
+
+- Require first-launch administrator setup and authenticated access to the library and private HTTP API.
+- Share an invite link for a synchronized library listening session.
+- Add optional genre-based Auto-queue.
+- Preserve failed Discover downloads when clearing finished jobs.
+- Support Android bearer authentication and HTTP playback on the existing service.
+
 ## 0.1.4
 
 - Download queue now shows every active job plus recent history, with server-wide **Cancel queued**, **Retry failed**, exact error text, and a no-progress warning for stalled jobs.

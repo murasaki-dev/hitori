@@ -144,32 +144,41 @@ fn parse_term(raw: &str) -> Option<SearchTerm> {
     (!text.is_empty()).then_some(SearchTerm { text, tag_only })
 }
 
-/// SQL predicate plus its LIKE arguments for one search term.
+/// SQL predicate plus its arguments for one search term.
 fn term_sql(term: &SearchTerm) -> (String, Vec<String>) {
     let like = format!("%{}%", escape_like(&term.text));
+    let tag_sql = "EXISTS (SELECT 1 FROM track_tags tt WHERE tt.track_id = t.id AND tt.tag LIKE ? ESCAPE '\\')";
     if term.tag_only {
-        (
-            "EXISTS (SELECT 1 FROM track_tags tt WHERE tt.track_id = t.id AND tt.tag LIKE ? ESCAPE '\\')"
-                .to_string(),
-            vec![like],
-        )
-    } else {
-        let mut predicate = "(t.title LIKE ? ESCAPE '\\' OR t.artist LIKE ? ESCAPE '\\' \
-             OR t.album_artist LIKE ? ESCAPE '\\' OR t.album LIKE ? ESCAPE '\\' \
-             OR t.genre LIKE ? ESCAPE '\\' \
-             OR EXISTS (SELECT 1 FROM track_tags tt WHERE tt.track_id = t.id AND tt.tag LIKE ? ESCAPE '\\') \
-             OR COALESCE(t.lyrics_plain, t.lyrics_synced, '') LIKE ? ESCAPE '\\' \
-             OR t.search_romaji LIKE ? ESCAPE '\\'"
-            .to_string();
-        let mut args = vec![like; 8];
-        let collapsed = collapse_alnum(&term.text);
-        if collapsed.chars().count() >= 2 {
-            predicate.push_str(" OR t.search_romaji LIKE ? ESCAPE '\\'");
-            args.push(format!("%{}%", escape_like(&collapsed)));
-        }
-        predicate.push(')');
-        (predicate, args)
+        return (tag_sql.to_string(), vec![like]);
     }
+
+    let lower = term.text.to_lowercase();
+    let compact = compact_term(&term.text);
+    let mut parts = Vec::new();
+    let mut args = Vec::new();
+    for column in ["title", "artist", "album_artist", "album", "genre", "search_romaji"] {
+        parts.push(format!("track_search_contains(t.{column}, ?, ?)"));
+        args.extend([lower.clone(), compact.clone()]);
+    }
+    parts.push(tag_sql.to_string());
+    parts.push("COALESCE(t.lyrics_plain, '') LIKE ? ESCAPE '\\'".into());
+    parts.push("COALESCE(t.lyrics_synced, '') LIKE ? ESCAPE '\\'".into());
+    args.extend([like.clone(), like.clone(), like]);
+    (format!("({})", parts.join(" OR ")), args)
+}
+
+fn compact_term(text: &str) -> String {
+    let compact = collapse_alnum(text);
+    if compact.chars().count() >= 2 {
+        compact
+    } else {
+        String::new()
+    }
+}
+
+pub(crate) fn search_contains(field: &str, lower: &str, compact: &str) -> bool {
+    field.to_lowercase().contains(lower)
+        || (!compact.is_empty() && collapse_alnum(field).contains(compact))
 }
 
 fn contains_ci(haystack: &str, needle: &str) -> bool {
@@ -183,6 +192,9 @@ fn matched_in(
     search_romaji: Option<&str>,
 ) -> Vec<String> {
     let field = |key: &str| track.get(key).and_then(|v| v.as_str()).unwrap_or("");
+    let matches = |value: &str, term: &SearchTerm| {
+        search_contains(value, &term.text.to_lowercase(), &compact_term(&term.text))
+    };
     let tag_list: Vec<String> = track
         .get("tags")
         .and_then(|v| v.as_array())
@@ -191,19 +203,19 @@ fn matched_in(
     let general: Vec<&SearchTerm> = terms.iter().filter(|t| !t.tag_only).collect();
 
     let mut out = Vec::new();
-    if general.iter().any(|t| contains_ci(field("title"), &t.text)) {
+    if general.iter().any(|t| matches(field("title"), t)) {
         out.push("title");
     }
     if general
         .iter()
-        .any(|t| contains_ci(field("artist"), &t.text) || contains_ci(field("albumArtist"), &t.text))
+        .any(|t| matches(field("artist"), t) || matches(field("albumArtist"), t))
     {
         out.push("artist");
     }
-    if general.iter().any(|t| contains_ci(field("album"), &t.text)) {
+    if general.iter().any(|t| matches(field("album"), t)) {
         out.push("album");
     }
-    if general.iter().any(|t| contains_ci(field("genre"), &t.text)) {
+    if general.iter().any(|t| matches(field("genre"), t)) {
         out.push("genre");
     }
     // General terms may also match tags; `#tag` terms match only tags.
@@ -214,26 +226,15 @@ fn matched_in(
         out.push("tag");
     }
     if let Some((plain, synced)) = lyrics {
-        let haystack = plain
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .map(str::to_string)
-            .or_else(|| synced.as_deref().map(scanner::strip_timestamps))
-            .unwrap_or_default();
-        if general.iter().any(|t| contains_ci(&haystack, &t.text)) {
+        if general.iter().any(|t| {
+            plain.as_deref().is_some_and(|line| contains_ci(line, &t.text))
+                || synced.as_deref().is_some_and(|line| contains_ci(line, &t.text))
+        }) {
             out.push("lyrics");
         }
     }
     if let Some(romaji) = search_romaji {
-        let romaji_lower = romaji.to_lowercase();
-        let hit = general.iter().any(|t| {
-            contains_ci(romaji, &t.text)
-                || {
-                    let collapsed = collapse_alnum(&t.text);
-                    collapsed.chars().count() >= 2 && romaji_lower.contains(&collapsed)
-                }
-        });
-        if hit {
+        if general.iter().any(|t| matches(romaji, t)) {
             out.push("romaji");
         }
     }
@@ -246,7 +247,8 @@ fn lyric_snippet(lyrics: &(Option<String>, Option<String>), terms: &[SearchTerm]
     if general.is_empty() {
         return None;
     }
-    let text = match lyrics.0.as_deref().filter(|s| !s.trim().is_empty()) {
+    let matches = |text: &str| general.iter().any(|t| contains_ci(text, &t.text));
+    let text = match lyrics.0.as_deref().filter(|s| matches(s)) {
         Some(plain) => plain.to_string(),
         None => scanner::strip_timestamps(lyrics.1.as_deref()?),
     };
@@ -311,9 +313,23 @@ pub async fn list_tracks(
     let mut terms: Vec<SearchTerm> = vec![];
     let has_q = q.get("q").map(|s| !s.trim().is_empty()).unwrap_or(false);
     if let Some(raw) = q.get("q").map(|s| s.trim()).filter(|s| !s.is_empty()) {
-        // Full-phrase match OR an AND-match over up to 8 tokens; `#tag` tokens hit tags only.
-        let phrase = parse_term(raw);
-        let tokens: Vec<SearchTerm> = raw.split_whitespace().take(8).filter_map(parse_term).collect();
+        // Separators pasted between title and artist are optional in a multi-token query.
+        // An explicit hashtag must pass the tag predicate even if the phrase appears in lyrics.
+        let words = raw.split_whitespace();
+        let multiple_words = words.clone().take(2).count() == 2;
+        let phrase = if multiple_words && !words.clone().skip(1).any(|word| word.starts_with('#')) {
+            parse_term(raw)
+        } else {
+            None
+        };
+        let tokens: Vec<SearchTerm> = words
+            .filter(|word| {
+                !multiple_words
+                    || !word.chars().all(|c| "-\u{2013}\u{2014}:/|,".contains(c))
+            })
+            .take(8)
+            .filter_map(parse_term)
+            .collect();
         let mut parts: Vec<String> = Vec::new();
         if let Some(p) = &phrase {
             let (sql, a) = term_sql(p);
@@ -411,7 +427,7 @@ pub async fn list_tracks(
         params_from_iter(args.iter()),
         |r| r.get(0),
     )?;
-    let mut stmt = conn.prepare(&format!("{TRACK_SELECT}{clause} ORDER BY {order} LIMIT {limit} OFFSET {offset}"))?;
+    let mut stmt = conn.prepare(&format!("{TRACK_SELECT}{clause} ORDER BY {order}, t.id LIMIT {limit} OFFSET {offset}"))?;
     let mut tracks = stmt
         .query_map(params_from_iter(args.iter()), track_from_row)?
         .collect::<Result<Vec<_>, _>>()?;
@@ -2019,3 +2035,70 @@ pub async fn delete_track_artwork(
     })))
 }
 
+#[cfg(test)]
+mod search_tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    #[tokio::test]
+    async fn track_search_matches_unicode_punctuation_and_spaced_romaji() {
+        let directory = tempfile::tempdir().unwrap();
+        let cfg = crate::config::Config::for_paths(
+            directory.path().join("data"),
+            directory.path().join("music"),
+        );
+        let conn = db::open_memory().unwrap();
+        conn.execute_batch(
+            "INSERT INTO tracks
+                (id, path, title, artist, album_artist, album, genre, format,
+                 size_bytes, mtime_secs, added_at, search_romaji, lyrics_plain, lyrics_synced)
+             VALUES
+                (1, 'first.flac', 'Blue-Bird', 'BEYONC\u{00c9}', 'BEYONC\u{00c9}', 'Album', 'Pop',
+                 'flac', 0, 0, 0, 'a o i to ri', 'different words', '[00:02]rare refrain'),
+                (2, 'second.mp3', 'Blue-Bird', 'BEYONC\u{00c9}', 'BEYONC\u{00c9}', 'Album', 'Pop',
+                 'mp3', 0, 0, 0, 'a o i to ri', NULL, NULL),
+                (3, 'third.flac', 'Other', 'Someone', 'Someone', 'Album', 'Rock',
+                 'flac', 0, 0, 0, '', 'bluebird #favorite beyonc\u{00e9}', NULL);
+             INSERT INTO track_tags (track_id, tag) VALUES (1, 'favorite'), (2, 'favorite');",
+        )
+        .unwrap();
+        let app = AppState::new(Arc::new(Mutex::new(conn)), cfg);
+        for (query, filters, expected, matched_in) in [
+            ("bluebird beyonc\u{00e9}", "format", 1, "title"),
+            ("Beyonc\u{00e9} \u{2014} Blue-Bird #favorite", "tag", 2, "artist"),
+            ("aoitori", "format", 1, "romaji"),
+            ("rare refrain", "format", 1, "lyrics"),
+            ("bluebird #favorite beyonc\u{00e9}", "format", 1, "tag"),
+        ] {
+            let value = if filters == "format" { "flac" } else { "favorite" };
+            let mut params = HashMap::from([
+                ("q".into(), query.into()),
+                (filters.into(), value.into()),
+                ("genre".into(), "pop".into()),
+                ("sort".into(), "title_asc".into()),
+                ("limit".into(), "1".into()),
+            ]);
+            let Json(result) = list_tracks(State(app.clone()), Query(params.clone())).await.unwrap();
+            assert_eq!(result["total"], expected, "{query}");
+            assert_eq!(result["tracks"][0]["id"], 1, "{query}");
+            assert!(result["tracks"][0]["matchedIn"]
+                .as_array()
+                .unwrap()
+                .contains(&json!(matched_in)), "{query}");
+            if matched_in == "lyrics" {
+                assert_eq!(result["tracks"][0]["lyricSnippet"], "rare refrain");
+            }
+            if expected == 2 {
+                params.insert("offset".into(), "1".into());
+                let Json(next) = list_tracks(State(app.clone()), Query(params)).await.unwrap();
+                assert_eq!(next["total"], 2);
+                assert_eq!(next["tracks"][0]["id"], 2);
+            }
+        }
+        let Json(result) = list_tracks(
+            State(app),
+            Query(HashMap::from([("q".into(), "bluebird #favorite beyonc\u{00e9}".into())])),
+        ).await.unwrap();
+        assert_eq!(result["total"], 2);
+    }
+}

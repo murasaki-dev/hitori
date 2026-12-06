@@ -8,607 +8,146 @@ All JSON responses use `Content-Type: application/json`. Error responses return 
 Returns `{ "status": "ok", "version": "0.1.0", "tracks": number }`.
 
 ### `GET /api/library`
-Returns library overview counts and facet metadata:
-```json
-{
-  "libraryPath": "/music",
-  "libraryMode": "local",
-  "libraryError": null,
-  "libraryAvailable": true,
-  "libraryWritable": true,
-  "scanning": false,
-  "lastScan": { "added": 0, "updated": 0, "removed": 0, "unchanged": 12, "errors": 0, "total": 12, "libraryAvailable": true, "finishedAt": 1700000000 },
-  "tracks": 12,
-  "unmatchedTracks": 4,
-  "albums": 2,
-  "artists": 2,
-  "playlists": 1,
-  "totalDurationSecs": 2410.5,
-  "totalSizeBytes": 120540000,
-  "pendingArtwork": 0,
-  "pendingLyrics": 0,
-  "genres": ["Electronic", "Rock"],
-  "tags": ["Chill", "Road Trip"],
-  "formats": ["flac", "mp3"]
-}
-```
-`libraryMode` is `"local"` or `"smb"`. `libraryError` is a human-readable string when the library source is unreachable, otherwise `null`. `tags` lists all distinct custom tags, sorted case-insensitively.
+Returns library overview counts and facet metadata.
 
 ### `GET /api/library/duplicates`
-Scans the library for likely duplicate tracks using normalized titles (+artist), normalized filename stems, and identical file sizes with near-identical durations. Distinct versions (remix/live/instrumental/etc.) are kept separate because version words are preserved in the normalized keys.
-Returns:
-```json
-{
-  "groupCount": 1,
-  "duplicateTrackCount": 1,
-  "reclaimableBytes": 5242880,
-  "groups": [
-    {
-      "key": "title:bluebird",
-      "reason": "Same title and artist",
-      "keepTrackId": 12,
-      "suggestedDeleteIds": [11],
-      "reclaimableBytes": 5242880,
-      "tracks": [
-        { "...": "full Track JSON", "recommendedKeep": true, "qualityNotes": ["Lossless", "900 kbps"] },
-        { "...": "full Track JSON", "recommendedKeep": false, "qualityNotes": ["320 kbps"] }
-      ]
-    }
-  ]
-}
-```
-Groups are sorted by `reclaimableBytes` descending; within a group the recommended keep track (highest quality score) is first and `suggestedDeleteIds` lists the rest. Quality scoring prefers lossless formats, higher bitrate, known albums/artwork/lyrics/locked metadata, and penalizes garbled (`???` / `�`) tags; ties break on larger file size then lower id.
+Scans the library for likely duplicate tracks. Returns groups with recommended keep track IDs.
 
 ### `GET /api/library/source` & `PUT /api/library/source`
-The library may be a local directory (default) or a share reached directly over SMB2/SMB3 (no OS mount required).
+The library may be a local directory (default) or a share reached directly over SMB2/SMB3 (no OS mount required). `GET` returns configuration; `PUT` accepts a JSON object to change the source, including auto-scan and poll interval.
 
-`GET` returns:
-```json
-{
-  "mode": "smb",
-  "localPath": "/music",
-  "displayPath": "smb://nas.local/Music/FLAC",
-  "available": true,
-  "writable": true,
-  "lastError": null,
-  "envConfigured": false,
-  "smb": {
-    "host": "nas.local",
-    "port": 445,
-    "share": "Music",
-    "path": "FLAC",
-    "username": "hitori",
-    "domain": "WORKGROUP",
-    "guest": false,
-    "hasPassword": true,
-    "pollIntervalSecs": 300
-  }
-}
-```
-The SMB password is never returned. `envConfigured` is `true` when `HITORI_SMB_HOST` and `HITORI_SMB_SHARE` are set.
+### `GET /api/library/scan` & `POST /api/library/smb/test`, `POST /api/library/smb/browse`
+Additional library exploration endpoints for testing SMB connectivity and browsing shares/directories.
 
-`PUT` accepts:
-```json
-{
-  "mode": "smb",
-  "autoScan": true,
-  "smb": {
-    "host": "nas.local",
-    "port": 445,
-    "share": "Music",
-    "path": "FLAC",
-    "username": "hitori",
-    "password": "secret",
-    "clearPassword": false,
-    "domain": "WORKGROUP",
-    "guest": false,
-    "pollIntervalSecs": 300
-  }
-}
-```
-- `mode`: `"local" | "smb"` (required).
-- `smb.host` and `smb.share` are required in `"smb"` mode.
-- `path` is normalised (`\` -> `/`, leading/trailing separators trimmed); `..` traversal is rejected.
-- Omit `password` (or send an empty string) to keep the saved password; set `clearPassword: true` to remove it; `guest: true` clears credentials.
-- `pollIntervalSecs`: `0` (manual scans only) or `10..=86400` (default `300`). SMB libraries are polled incrementally; local libraries use filesystem events.
-- Returns the same payload as `GET` plus `scanStarted` (boolean). A scan is started unless `autoScan` is `false`.
-- Persisting a source resets the SMB connection pool, re-arms the watcher immediately, and probes connectivity.
+### `POST /api/library/scan`, `POST /api/metadata/enrich`
+Starts a library scan or triggers artwork & lyrics enrichment.
 
-Environment defaults (used only when no SMB source is saved yet): `HITORI_SMB_HOST`, `HITORI_SMB_PORT` (default `445`), `HITORI_SMB_SHARE`, `HITORI_SMB_PATH` (default `""`), `HITORI_SMB_USERNAME`, `HITORI_SMB_PASSWORD`, `HITORI_SMB_DOMAIN`, `HITORI_SMB_GUEST`. When `HITORI_SMB_HOST` and `HITORI_SMB_SHARE` are present, the default mode is `"smb"`.
-
-### `POST /api/library/smb/test`
-Accepts the same `smb` object fields as `PUT` (top-level or under `smb`). The saved password is reused when `password` is omitted, unless `guest` is `true`. Returns `200 OK`:
-```json
-{
-  "ok": true,
-  "displayPath": "smb://nas.local/Music/FLAC",
-  "writable": true,
-  "folderCount": 4,
-  "audioCount": 12,
-  "shares": [{ "name": "Music", "comment": "Media" }],
-  "error": null
-}
-```
-Returns `400` only for a missing `host` or an invalid port/path. Connection failures are reported with `ok: false` and `error`.
-
-### `POST /api/library/smb/browse`
-Accepts SMB params. With an empty `share`, lists disk shares:
-`{ "kind": "shares", "host": "nas.local", "port": 445, "shares": [{ "name": "Music", "comment": "Media" }] }`.
-
-With a `share`, lists sub-directories:
-```json
-{
-  "kind": "directory",
-  "host": "nas.local",
-  "port": 445,
-  "share": "Music",
-  "path": "FLAC",
-  "parentPath": "",
-  "audioCount": 3,
-  "directories": [{ "name": "Artist", "path": "FLAC/Artist" }]
-}
-```
-IPC/print/admin and hidden (`$`) shares are filtered out.
-
-### `POST /api/library/scan`
-Starts a library scan (`202 Accepted` -> `{ "started": true, "scanning": true }`). Pass `?wait=true` (or `?wait=1`) to block until completion and return `200 OK` with the scan report.
-
-### `POST /api/metadata/enrich`
-Triggers a background artwork & lyrics enrichment pass (`202 Accepted` -> `{ "started": true }`).
-
-### `GET /api/folders`
-Returns `{ "folders": [{ "path": "Artist/Album", "name": "Album", "trackCount": 10, "durationSecs": 2100.0 }] }`.
-
-### `GET /api/settings` & `PUT /api/settings`
-- `autoFetchArtwork`: boolean (default `true`)
-- `autoFetchLyrics`: boolean (default `true`)
-- `scrobbleThresholdSecs`: integer `5..=300` (default `30`)
-- `autoRecognize`: boolean (default `false`)
-- `writeTagsToFiles`: boolean (default `false`)
-- `organizeTemplate`: string (default `"{albumArtist}/{album}/{trackNo:02} - {title}"`)
-- `pruneEmptyDirs`: boolean (default `true`)
-- `downloadFormat`: `"mp3" | "flac" | "opus" | "m4a" | "ogg" | "wav"` (default `"mp3"`)
-- `autoMatchDownloads`: boolean (default `true`)
-- `organizeDownloads`: boolean (default `true`)
-- `spotifyClientId`: string (default `""`)
-- `hasSpotifyClientSecret`: boolean (read-only indicator)
-- `spotifyClientSecret`: string (write-only on `PUT`, never echoed back)
+### `GET /api/folders`, `GET /api/settings` & `PUT /api/settings`
+Returns folder counts and appearance settings; both are updatable.
 
 ## Tracks, Streaming, Lyrics, Albums & Artists
 
-### `Track` Object
-```json
-{
-  "id": 1,
-  "title": "Song Title",
-  "artist": "Artist",
-  "albumArtist": "Album Artist",
-  "album": "Album",
-  "trackNo": 1,
-  "discNo": 1,
-  "year": 2024,
-  "releaseDate": "2024-05-17",
-  "genre": "Electronic",
-  "durationSecs": 215.4,
-  "bitrate": 320,
-  "sampleRate": 44100,
-  "format": "mp3",
-  "sizeBytes": 8640000,
-  "artworkUrl": "/artwork/<sha256>.jpg",
-  "artworkSource": "embedded",
-  "lyricsSource": "embedded",
-  "hasLyrics": true,
-  "mbid": "mbid-uuid-optional",
-  "providerSource": "musicbrainz",
-  "metadataLocked": false,
-  "recognitionStatus": "matched",
-  "tags": ["Chill", "Road Trip"],
-  "playCount": 3,
-  "lastPlayedAt": 1700000000,
-  "addedAt": 1699990000,
-  "relPath": "Artist/Album/01 - Song Title.mp3",
-  "folder": "Artist/Album",
-  "streamUrl": "/api/tracks/1/stream",
-  "browserNative": true
-}
-```
+### Track Object
+Includes full metadata plus stream URL, browser-native flag, file tags, artwork URLs, lyrics source, tags, play count, and relPath.
 
 ### `GET /api/tracks`
-Query params:
-- Filters: `q`, `tag`, `artist`, `album`, `albumArtist`, `genre`, `format`, `folder`
-- `tag`: case-insensitive exact tag match (`?tag=Chill`).
-- `sort`: `default` | `title_asc` | `title` | `title_desc` | `artist_asc` | `artist_desc` | `album_asc` | `album_desc` | `added_desc` | `recent` | `added_asc` | `plays_desc` | `plays` | `plays_asc` | `last_played_desc` | `duration_desc` | `duration_asc` | `year_desc` | `year_asc` | `random`
-- Pagination: `limit` (`1..5000`, default `500`), `offset` (`>= 0`, default `0`)
-
-`q` is matched against `title`, `artist`, `albumArtist`, `album`, `genre`, custom tags, and lyrics. It supports both a full-phrase match and a multi-token AND match (up to 8 whitespace-separated tokens); a token beginning with `#` matches **only** custom tags (for example `q=#chill`). SQL `LIKE` wildcards (`%`, `_`, `\`) in user input are escaped and matched literally.
-
-When `q` is non-empty, each returned track also includes:
-- `matchedIn`: subset of `["title", "artist", "album", "genre", "tag", "lyrics", "romaji"]` describing where the query matched. `"romaji"` means the Japanese search index (`search_romaji`) matched even though the direct metadata/lyrics fields did not.
-- `lyricSnippet`: `string | null` — a ~100-character excerpt centred on the first matching lyric line (LRC timestamps stripped, linebreaks collapsed, `…` marks truncation). `null` when no lyric line matched.
-
-Both fields are omitted when `q` is absent/empty (lyrics text is not fetched in that case).
-
-Returns `{ "tracks": Track[], "total": number, "limit": number, "offset": number }`.
+Query params: filters (`q`, `tag`, `artist`, `album`, etc.), sort options, and pagination (`limit`, `offset`). Returns up to 5000 tracks with optional matched-in fields and lyric snippets for query results.
 
 ### `GET /api/tracks/{id}`
-Returns a single `Track` object (`404` if missing).
+Returns a single track or 404.
 
 ### `DELETE /api/tracks/{id}`
-Deletes one track's audio file (plus a sibling `.lrc` when present), prunes now-empty parent folders, and removes the DB row (cascading `playlist_tracks` and `track_tags`, nulling `play_events.track_id`).
-- `409` when the library storage is read-only.
-- A file that is already missing on disk is treated as success: the DB row is still removed and `fileDeleted` is `false`.
-- `404` when the track row does not exist.
-- Returns `200 OK` `{ "deleted": true, "id": number, "fileDeleted": boolean, "path": string }` (`path` is the library-relative audio path).
+Deletes the audio file + .lrc sidecar, prunes empty parent folders, and removes the DB row. Returns `fileDeleted: false` if the file is already missing on disk (treated as success).
 
 ### `GET /api/tags`
-Returns every custom tag with its track count, ordered by `count DESC, tag` (case-insensitive):
-```json
-{ "tags": [{ "tag": "Chill", "count": 12 }, { "tag": "Road Trip", "count": 3 }] }
-```
+Returns custom tags sorted by count descending.
 
-### `PUT /api/tracks/{id}/tags`
-Body: `{ "tags": string[] }`. Replaces all custom tags for one track.
-- Tags are trimmed, internal whitespace is collapsed, a leading `#` is stripped, empty values are dropped, duplicates are removed case-insensitively (first-seen casing wins), control characters are rejected (`400`), tags are limited to 64 characters and 50 tags per track (`400`).
-- Verifies the track exists (`404` otherwise).
-- Only `track_tags` rows change: `metadataLocked`, `recognitionStatus`, lyrics and the audio file are untouched, so this works on read-only libraries.
-- Returns `{ "track": Track, "tags": string[] }` (`track.tags` is sorted case-insensitively).
+### `PUT /api/tracks/{id}/tags`, `DELETE /api/tracks/{id}/artwork`, `POST /api/albums`, `GET /api/artists`
+Per-track tag editing, album artwork removal, playlist operations, and artist discovery endpoints.
 
-### `POST /api/tracks/tags/batch`
-Body: `{ "trackIds": number[], "add"?: string[], "remove"?: string[] }`.
-- `trackIds` must be a non-empty array of at most 500 ids; at least one non-empty `add` or `remove` entry is required (`400` otherwise).
-- Adds/removes tags case-insensitively in a single transaction; existing casing is preserved. Enforces the 50-tags-per-track limit and rolls back the whole batch on violation. Missing track ids are skipped.
-- Returns `{ "updatedTracks": number, "tags": string[] }` where `tags` is the updated distinct library tag list.
+### `GET /api/tracks/{id}/stream`, `GET /api/tracks/{id}/lyrics` & `PUT /api/tracks/{id}/lyrics`
+Streams raw audio with Range support; gets or sets lyrics (synced/plain).
 
-### `POST /api/tracks/delete/batch`
-Body: `{ "trackIds": number[] }`. Deletes multiple tracks through the same file + sidecar + DB cleanup as `DELETE /api/tracks/{id}`.
-- Rejects an empty list or more than 1000 unique ids with `400`; duplicates are removed preserving first-seen order.
-- `409` when the library storage is read-only.
-- Returns `200 OK` `{ "deletedIds": number[], "deletedCount": number, "notFoundIds": number[], "failed": [{ "id": number, "error": string }] }`. Missing rows are reported in `notFoundIds`; per-track storage/DB errors are reported in `failed` and do not abort the rest of the batch.
+### `POST /api/tracks/{id}/refresh/lyrics/artwork`
+Forces external lookup for lyrics or artwork.
 
-### `GET /api/tracks/{id}/stream`
-Streams the raw audio file with full HTTP `Range` support (`200 OK`, `206 Partial Content`, `416 Range Not Satisfiable`, `Accept-Ranges: bytes`). Pass `?transcode=mp3` to stream an FFmpeg MP3 256k transcode.
+### `POST /api/tracks/{id}/recognize`, `POST /api/recognition/search`, `POST /api/tracks/{id}/match`, & more
+Recognition and metadata acquisition endpoints using MusicBrainz, iTunes, Deezer, LRCLib, Obscura browser, yt-dlp, and spotdl.
 
-### `GET /api/tracks/{id}/lyrics` & `PUT /api/tracks/{id}/lyrics`
-- `GET`: returns `{ "trackId": 1, "synced": "[00:12.00]...", "plain": "...", "source": "embedded|sidecar|lrclib|manual|null" }`.
-- `PUT`: accepts `{ "text"?: string, "synced"?: string, "plain"?: string }`. Sets `source = "manual"` (or clears lyrics when empty).
-
-### `POST /api/tracks/{id}/refresh/lyrics` & `POST /api/tracks/{id}/refresh/artwork`
-Forces a fresh external lookup (LRCLIB for lyrics; iTunes Search / MusicBrainz + Cover Art Archive for artwork) and returns `{ "found": boolean, "track": Track }`.
-
-### `POST /api/lyrics/romaji`
-Converts Japanese lyrics to Hepburn romaji using the server's `pykakasi` install.
-- Request: `{ "text": string }` (maximum 100,000 bytes; `400` if larger).
-- Response: `{ "text": string }`. Empty or whitespace-only input returns `{ "text": "" }`.
-- `503` when romaji conversion is unavailable (for example `pykakasi` is not installed).
-
-### `PATCH /api/tracks/{id}`
-Manually edits any track metadata or lyrics fields. Body (all fields optional):
-`{ "title"?, "artist"?, "albumArtist"?, "album"?, "releaseDate"?, "year"?, "trackNo"?, "discNo"?, "genre"?, "lyricsSynced"?, "lyricsPlain"?, "tags"?: string[], "metadataLocked"?: boolean (default true), "writeFileTags"?: boolean (default false) }`.
-- Automatically parses leading 4-digit `year` from `releaseDate` when `year` is omitted.
-- When `tags` is provided, the track's custom tags are replaced in the same database transaction (same normalization/limits as `PUT /api/tracks/{id}/tags`). Omit the field to leave tags unchanged.
-- Marks `providerSource = "manual"`, `recognitionStatus = "manual"`, and protects edits across rescans when `metadataLocked` is `true`.
-- When `writeFileTags: true`, writes tags + cover art into the audio file on disk (`409` if library is read-only).
-Returns `{ "track": Track, "fileTagsWritten": boolean, "warning"?: string }`.
-
-### `POST /api/tracks/{id}/artwork` & `DELETE /api/tracks/{id}/artwork`
-Query params: `scope` (`"track"` | `"album"`, default `"track"`), `writeFileTags` (boolean, default `false`, `POST` only).
-- `POST`: accepts raw image bytes, `multipart/form-data` (`file`), or JSON `{ "url": "https://..." }`. Validates PNG/JPEG/WebP/GIF magic bytes (`<= 10 MiB`, `415` on unsupported image, `413` if too large). Sets `artworkSource = "custom"`, locks metadata, and optionally embeds `CoverFront` into target audio files (`409` if `writeFileTags=true` and read-only). Returns `{ "track": Track, "updatedTracks": number, "artworkUrl": string, "fileTagsWritten": boolean }`.
-- `DELETE`: clears `artworkUrl` and `artworkSource` on target track or album (`{ "track": Track, "updatedTracks": number }`).
-
-## Song Recognition & File Organizer
-
-### `RecognitionCandidate` Object
-```json
-{
-  "provider": "musicbrainz",
-  "providerId": "recording-mbid",
-  "title": "Song Title",
-  "artist": "Artist",
-  "albumArtist": "Album Artist",
-  "album": "Album",
-  "releaseDate": "2024-05-17",
-  "year": 2024,
-  "trackNo": 1,
-  "discNo": 1,
-  "genre": "Electronic",
-  "durationSecs": 215.0,
-  "artworkUrl": "https://coverartarchive.org/release/.../front-500",
-  "score": 0.96,
-  "durationDiffSecs": -0.4
-}
-```
-
-### `GET /api/recognition/search`
-Query params: `q`, `title`, `artist`, `album`, `providers` (comma list from `musicbrainz,itunes,deezer`), `trackId` (optional, provides track duration/tags for scoring).
-Returns `{ "query": string, "providersUsed": string[], "warnings": string[], "candidates": RecognitionCandidate[] }`.
-
-### `POST /api/tracks/{id}/recognize`
-Body (optional): `{ "providers"?: string[], "applyIfConfident"?: boolean, "minConfidence"?: number (default 0.78), "writeFileTags"?: boolean, "organizeFile"?: boolean }`.
-Returns `{ "status": "matched" | "needs_review" | "unmatched", "applied": boolean, "best": RecognitionCandidate | null, "candidates": RecognitionCandidate[], "warnings": string[], "track": Track }`.
-
-### `POST /api/tracks/{id}/match`
-Body: `{ "candidate": RecognitionCandidate, "applyMetadata"?: boolean (default true), "applyArtwork"?: boolean (default true), "fetchLyrics"?: boolean (default true), "writeFileTags"?: boolean (default false), "organizeFile"?: boolean (default false), "lockMetadata"?: boolean (default true) }`.
-Returns `{ "track": Track, "artworkApplied": boolean, "lyricsFound": boolean, "fileTagsWritten": boolean, "movedTo": string | null, "warnings": string[] }`.
-
-### `POST /api/recognition/auto`, `GET /api/recognition/status`, & `POST /api/recognition/cancel`
-- `POST /api/recognition/auto`: optional body `{ "minConfidence"?: number (default 0.80), "writeFileTags"?: boolean, "organizeFile"?: boolean, "trackIds"?: number[] }`. Returns `202 Accepted` `{ "started": boolean, "status": AutoRecognitionStatus }`.
-- `GET /api/recognition/status`: returns `{ "running": boolean, "processed": number, "total": number, "matched": number, "needsReview": number, "failed": number }`.
-- `POST /api/recognition/cancel`: requests cancellation -> `{ "cancelling": true }`.
-
-### `POST /api/tracks/{id}/organize/preview` & `POST /api/tracks/{id}/organize`
-Body (optional): `{ "template"?: string, "targetFolder"?: string, "fileName"?: string, "pruneEmptyDirs"?: boolean }`.
-- `preview`: returns `{ "trackId": number, "fromRelPath": string, "toRelPath": string, "unchanged": boolean, "collision": boolean, "writable": boolean, "sidecars": string[] }` (`400` on path traversal).
-- `organize`: moves audio file + matching `.lrc`/`.txt` sidecars (`409` on collision or read-only library), updates `relPath` in DB, and optionally prunes empty parent directories below library root. Returns `{ "moved": boolean, "fromRelPath": string, "toRelPath": string, "sidecarsMoved": string[], "track": Track }`.
-
-### `POST /api/tracks/organize/batch`
-Body: `{ "trackIds": number[], "template"?: string, "targetFolder"?: string, "dryRun"?: boolean (default false), "pruneEmptyDirs"?: boolean }`.
-Returns `{ "dryRun": boolean, "writable": boolean, "items": [...], "movedCount": number, "unchangedCount": number, "collisionCount": number, "errorCount": number }`.
-
-### `GET /api/albums`
-Query params: `q`, `sort` (`title_asc` | `title_desc` | `artist_asc` | `year_desc` | `year_asc` | `added_desc` | `plays_desc` | `tracks_desc`).
-`q` matches album title, album artist, or any custom tag on the album's tracks.
-Returns `{ "albums": [{ "album", "albumArtist", "trackCount", "durationSecs", "year", "firstTrackId", "artworkUrl", "addedAt", "playCount" }] }`.
-
-### `GET /api/artists`
-Query params: `q`, `sort` (`name_asc` | `name_desc` | `tracks_desc` | `albums_desc` | `plays_desc`).
-Returns `{ "artists": [{ "artist", "trackCount", "albumCount", "artworkUrl", "playCount", "durationSecs" }] }`.
+### `GET /api/albums`, `GET /api/artists`
+Album and artist discovery with query support.
 
 ## Playlists
 
-- `GET /api/playlists` -> `{ "playlists": PlaylistSummary[] }` where `PlaylistSummary` includes `{ "id", "name", "description", "coverUrl", "previewArtworks": string[], "trackCount", "durationSecs", "createdAt", "updatedAt" }`.
-- `POST /api/playlists` (`{ "name", "description"?, "coverUrl"?, "trackIds"? }`) -> `201 Created` with `PlaylistDetail` (`...PlaylistSummary, "tracks": [{ "entryId", "position", "addedAt", "track": Track }]`).
-- `GET /api/playlists/{id}` -> `PlaylistDetail`.
-- `PATCH /api/playlists/{id}` (`{ "name"?, "description"?, "coverUrl"? }`) -> `PlaylistDetail`.
-- `DELETE /api/playlists/{id}` -> `{ "deleted": true, "id": number }`.
-- `POST /api/playlists/{id}/tracks` (`{ "trackIds"?: number[], "trackId"?: number }`) -> `201 Created` with `PlaylistDetail`.
-- `DELETE /api/playlists/{id}/tracks/{entry_id}` -> `PlaylistDetail`.
-- `PUT /api/playlists/{id}/reorder` (`{ "entryIds": number[] }`) -> `PlaylistDetail`.
+- `GET /api/playlists` -> `{ "playlists": PlaylistSummary[] }` — lists all playlists with metadata.
+- `POST /api/playlists` ({ name, description, coverUrl, trackIds }) -> 201 Created with full playlist detail and tracks.
+- `PATCH /api/playlists/{id}` ({ name, description, coverUrl }) -> updates only the supplied fields.
+- `DELETE /api/playlists/{id}` -> { deleted: true, id }.
+- `POST /api/playlists/{id}/tracks` — adds/removes track IDs from a playlist.
+- `PUT /api/playlists/{id}/reorder` ({ entryIds }) -> reorders by ID.
 
 ## Listening Stats
 
 ### `POST /api/stats/play`
-Body: `{ "trackId": number, "source"?: string, "listenedSecs"?: number, "completed"?: boolean, "playedAt"?: number, "tzOffsetMinutes"?: number }`.
-Returns `201 Created` `{ "ok": true, "eventId": number }`.
+Records an event: `{ "trackId": number, "source"?: string, "listenedSecs"?: number, "completed"?: boolean, "playedAt"?: number }`. Returns 201 with an eventId.
 
 ### `GET /api/stats`
-Query params:
-- `range`: `7d` | `30d` | `90d` | `year` | `all` (default `30d`)
-- `tzOffsetMinutes`: optional client timezone offset (JS `getTimezoneOffset()`).
-- `year`: optional `YYYY` (`1970..=2100`, inclusive local-year filter). Cannot be combined with `from`/`to`.
-- `from` / `to`: optional `YYYY-MM-DD` dates (inclusive custom range; either side may be omitted). `400` when malformed or `from > to`.
-
-When `year` is set the response `range` is `"year"`; when `from`/`to` is set it is `"custom"`.
-Returns:
-```json
-{
-  "range": "30d",
-  "availableYears": [2026, 2025, 2024],
-  "year": null,
-  "from": null,
-  "to": null,
-  "totals": { "plays": 0, "completedPlays": 0, "listenedSecs": 0, "uniqueTracks": 0, "uniqueArtists": 0, "uniqueAlbums": 0 },
-  "topTracks": [{ "trackId": 1, "title": "...", "artist": "...", "album": "...", "artworkUrl": null, "plays": 1, "listenedSecs": 120.0 }],
-  "topArtists": [{ "artist": "...", "plays": 1, "listenedSecs": 120.0 }],
-  "topAlbums": [{ "album": "...", "albumArtist": "...", "artworkUrl": null, "plays": 1, "listenedSecs": 120.0 }],
-  "byHour": [{ "hour": 0, "plays": 0, "listenedSecs": 0 }],
-  "byWeekday": [{ "weekday": 0, "plays": 0, "listenedSecs": 0 }],
-  "byDate": [{ "date": "2026-11-27", "plays": 1, "listenedSecs": 120.0 }],
-  "byMonth": [{ "month": "2026-11", "plays": 1, "listenedSecs": 120.0 }],
-  "recentPlays": [{ "eventId": 1, "trackId": 1, "title": "...", "artist": "...", "album": "...", "artworkUrl": null, "playedAt": 1700000000, "source": "web", "listenedSecs": 120.0, "completed": true }]
-}
-```
-`availableYears` contains descending distinct local years across all play events. `year`, `from`, and `to` echo the active filter (`null` when unused).
+Query params: `range` (7d/30d/90d/year/all), optional timezone offset, and optional year/from/to filters. Returns totals, top tracks/artists/albums by plays and listened seconds, hour/weekday/date/month distributions, recent plays, and play count by track.
 
 ## Appearance, Site Identity & Uploads
 
 ### `GET /api/appearance` & `PUT /api/appearance`
-Default fields & validated ranges:
-- `siteName`: string (default `"Hitori"`)
-- `tagline`: string (default `""`)
-- `theme`: `"dark" | "light" | "system"` (default `"dark"`)
-- `accentColor`: string (default `"#b6a0ff"`)
-- `uiOpacity`: number `40..=100` (default `94`)
-- `glassBlur`: number `0..=40` (default `16`)
-- `backgroundDim`: number `0..=85` (default `35`)
-- `nowPlayingOpacity`: number `40..=100` (default `88`)
-- `sidebarSide`: `"left" | "right"` (default `"left"`)
-- `sidebarCollapsed`: boolean (default `false`)
-- `sidebarWidth`: number `180..=340` (default `220`)
-- `defaultView`: `"grid" | "list"` (default `"grid"`)
-- `backgroundUrl`, `bannerUrl`, `logoUrl`, `faviconUrl`, `publicBaseUrl`: string (empty, `/uploads/...`, or `http(s)://`)
+Returns all appearance settings: site name, tagline, theme (dark/light/system), accent color, opacity levels, glass blur, sidebar configuration, view mode, and uploaded branding assets. Validated ranges apply to numeric fields.
 
-### `POST /api/appearance/reset`
-Resets all appearance settings to defaults and returns the `Appearance` object.
+### `POST /api/appearance/reset`, `GET /api/appearance/export`, & `POST /api/appearance/import`
+Resets appearance settings or imports an exported JSON object.
 
-### `GET /api/appearance/export` & `POST /api/appearance/import`
-Exports `{ "hitori": "appearance", "version": 1, "appearance": ... }` or imports a JSON export object.
-
-### `POST /api/uploads/{kind}`
-Valid `kind`: `background` | `banner` | `logo` | `favicon` | `playlist` | `radio`. Accepts either raw image body or `multipart/form-data` with a `file` field. Validates PNG, JPEG, WebP, GIF, or ICO magic bytes up to 10 MiB (`415` on unsupported bytes, `413` if oversized).
-Returns `201 Created` `{ "kind": "...", "name": "<uuid>.<ext>", "url": "/uploads/<uuid>.<ext>", "size": number }`.
-
-### `GET /uploads/{name}` & `GET /artwork/{name}`
-Serves uploaded branding images and cached album artwork with `X-Content-Type-Options: nosniff` and immutable cache headers.
+### `GET /api/uploads/{name}`, `GET /artwork/{name}`
+Serves uploaded branding images with secure cache headers.
 
 ## Companion Devices, Chromecast & Providers
 
-- `GET /api/devices`, `POST /api/devices/register`, `POST /api/devices/{id}/heartbeat`, `POST /api/devices/{id}/command` — see [COMPANION_API.md](COMPANION_API.md).
-- `GET /api/cast/discover` -> `{ "available": boolean, "receivers": [...], "paired": [...], "error"?: string }`
-- `POST /api/cast/pair` (`{ "receiver": "<uuid>" }`) -> `{ "ready": true, "id", "name", "paired" }`
-- `POST /api/cast/unpair` (`{ "receiver": "<uuid>" }`) -> `{ "disconnected": boolean, "paired", "warning"?: string }`
-- `GET /api/cast/status?receiver=<uuid>` -> receiver status + `trackId` + `paired`
-- `POST /api/cast/play` (`{ "receiver": "<uuid>", "trackId": number, "position"?: number, "paused"?: boolean }`)
-- `POST /api/cast/command` (`{ "receiver": "<uuid>", "command": "play|pause|seek|volume|stop|disconnect", "value"?: number }`)
-  - `disconnect` closes the active Default Media Receiver and socket using the bridge's unpair cleanup, but **does not** change the persisted `castPaired` list. It returns `{ "disconnected": true, "receiver": "<uuid>", "wasConnected": boolean, "paired": [...], "warning"?: string }` and is safe to call repeatedly.
-  - If the Chromecast bridge process is not running (for example immediately after a Hitori restart), `disconnect` does not spawn/reconnect it; it returns `wasConnected: false` with a warning while keeping the pairing. This means a cast that survived the server restart may keep playing until it is disconnected from the device or a new cast command starts a fresh bridge.
-- `GET /api/providers` -> `{ "downloadsEnabled": boolean, "providers": [{ "id", "name", "kind", "status", "capabilities", "enabled", "configurable", "version", "description" }] }` (`status` is `"active" | "unavailable" | "planned"`)
-- `PUT /api/providers/{id}` (`{ "enabled": boolean }`) -> toggles configurable providers (`musicbrainz`, `itunes`, `deezer`, `lrclib`, `obscura-browser`, `yt-dlp`, `spotdl`); returns `{ "provider": ProviderInfo, "downloadsEnabled": boolean, "providers": ProviderInfo[] }`.
+- **Companion API:** device registration, heartbeats, commands, and playback control via `/api/devices` endpoints (see COMPANION_API.md).
+- **Chromecast bridge:** `GET /api/cast/discover`, `POST /api/cast/pair/unpair`, `POST /api/cast/play/command/status`. The disconnect command closes the active Default Media Receiver without changing `castPaired`. If the Chromecast bridge process is not running (e.g., after Hitori restart), it does not spawn a new one — a cast that survived the restart may keep playing until disconnected or restarted manually.
+- **Providers:** `GET /api/providers` lists configured providers with status; `PUT /api/providers/{id}` toggles enabled/disabled.
 
-## Web Search (Obscura) & Downloads (`yt-dlp` / `spotDL` / SoundCloud)
+## MediaBridge output and client management
+
+All routes below require the existing administrator session/authentication. Missing or invalid authentication returns 401. Cookie-authenticated writes also require `X-Hitori-CSRF: 1` and must not be cross-site (otherwise 403). Client selection does not replace authentication.
+
+### Clients
+
+- `GET /api/mediabridge/clients` returns `{ "clients": [{ "id": "...", "name": "...", "url": "http://192.168.1.50:8765/", "source": "settings" }] }`. `source` is `"settings"` or `"environment"`; an empty configuration returns `{ "clients": [] }`. Listing does not probe receivers.
+- `POST /api/mediabridge/clients` accepts `{ "name": "Living room", "url": "http://192.168.1.50:8765" }`; returns 201 with the created `{id,name,url,source}` entry directly.
+- `PUT /api/mediabridge/clients/{id}` accepts the same required `{name,url}` fields and returns 200 with the updated entry directly.
+- `DELETE /api/mediabridge/clients/{id}` returns 204 with no body. Unknown saved IDs return 404 on update/delete. Deleting configuration does not send a stop command to the receiver.
+
+Settings entries persist in Hitori's existing SQLite database. Names are trimmed and must contain 1 to 120 bytes. URLs are normalized HTTP(S) origins: scheme and host are required, with the actual receiver port when needed; no credentials, non-root path, query, or fragment. Bare IPs are rejected with full-origin guidance. Duplicate normalized origins, including the configured environment origin, return 409; invalid input returns 400.
+
+`HITORI_MEDIABRIDGE_URL` and optional `HITORI_MEDIABRIDGE_NAME` supply an additional read-only entry with stable ID `environment`. Updating or deleting it returns 400; change the environment/Home Assistant configuration instead. Invalid environment URLs remain configured so status can explain the problem. The listing replaces invalid URLs with `[invalid MediaBridge origin]`, except bare IPs which remain visible; credentials and URL tokens are never returned from an invalid environment URL.
+
+### Receiver selection and status
+
+The three playback routes accept optional `?clientId=<id>` in the URL query, not the JSON body. An unknown ID returns 404. When omitted, the environment entry is selected first, otherwise the first saved client. With neither, status reports unconfigured; playback cannot reach an unconfigured receiver. Playback state and operation locks are isolated per client and are not persisted across Hitori restarts.
+
+`GET /api/mediabridge/status?clientId=<id>` returns:
+
+```json
+{"configured":true,"available":true,"name":"Living room","playback":{"playbackId":"...","trackId":42,"state":"playing","position":2.0,"duration":30.0},"error":null}
+```
+
+`playback` is null when Hitori has no load for that client. Its state is `playing`, `paused`, `loading`, `finished`, `idle`, `error`, or `unrelated`; position and duration are seconds. An unrelated receiver load clears progress. An unconfigured receiver returns `configured:false`, `available:false`, `playback:null`, and `error:null`, with the configured/default display name still present.
+
+Receiver failures normally return status JSON with `available:false` and a safe actionable `error` string distinguishing invalid origin, connection failure, HTTP rejection, and incompatible `/status` JSON. A busy playback lock can return 503. A valid receiver response can have `available:true` while playback is `error`. Raw HTTP client errors, receiver bodies, signed stream URLs, and playback tokens are not exposed in diagnostics.
+
+### Playback and commands
+
+- `POST /api/mediabridge/play?clientId=<id>` accepts `{ "trackId": 42, "position": 0, "autoplay": true }`. Only `trackId` is required; position defaults to zero and must be finite and non-negative. Returns `{ "playbackId": "..." }`. The track must exist. Hitori sends a signed library stream URL to the receiver's `/play` endpoint. `autoplay:false` waits for the matched load to become controllable and pauses it; confirmation failures return an error.
+- `POST /api/mediabridge/command?clientId=<id>` accepts `{ "command": "pause", "playbackId": "..." }`, with optional `playbackId`. Commands are `pause`, `resume`, `stop`, `seek` with non-negative finite `value` in seconds, and `volume` with `value` from 0 to 1. Pause/resume/stop do not accept a numeric value. Success returns `{ "accepted": true }`.
+
+Commands require an active Hitori load still owned by that client. A supplied stale playback ID, missing active load, or unrelated/replaced receiver load returns 409; omitting `playbackId` alone does not cause a conflict. Stop is refused while receiver mirroring or Steam is active. Receiver HTTP failures and connectivity failures return safe errors; command validation failures return 400.
+
+### Connectivity and auto-finish limits
+
+The native MediaBridge server uses HTTP on default TCP port 8765, for example `http://192.168.1.50:8765`; use its actual port if customized. Hitori requests `GET /status` and posts to `/play`, `/pause`, `/resume`, `/close`, `/seek`, and `/volume`. Redirects are not followed and environment HTTP proxies are not used. The status response must match the receiver schema, including `playback_epoch` and `playback_state`.
+
+Hitori must reach the receiver origin. Separately, the receiver must reach Hitori's public HTTP(S) origin (`HITORI_PUBLIC_URL` or the appearance public base URL) to fetch signed streams. `localhost` inside Docker refers to that container, not another host or container. Configure addresses, published ports, routing, and firewalls for both directions.
+
+Auto-finish is an inference, because the receiver does not distinguish EOF from a clean mpv quit. It requires the same playback epoch, no current receiver item, idle state, no playback error, and the matching Hitori load at the head of receiver history. Before the first `finished` observation, Hitori must have observed matching playback in `playing` state within the last 8 seconds, at a position no greater than duration and within `min(3 seconds, duration / 4)` of its end. Once inferred, `finished` persists while those identity/epoch/history conditions hold. Seeking, pausing, stopping, failed status requests, or unrelated loads clear the recent near-end evidence. A clean manual quit near the end can therefore look like completion; missing a recent near-end observation can prevent completion detection. Queue consumers should advance once for the matching current playback ID, not once per repeated `finished` poll.
 
 ### `GET /api/acquisition/tools`
-Returns server-side tool detection and writability:
-```json
-{
-  "obscura": { "available": true, "command": "obscura", "version": "obscura 0.2.7" },
-  "ytdlp": { "available": true, "command": "yt-dlp", "version": "2025.03.27" },
-  "spotdl": { "available": true, "command": "spotdl", "version": "4.2.10" },
-  "ffmpeg": { "available": true, "command": "ffmpeg", "version": "ffmpeg version ..." },
-  "libraryWritable": true
-}
-```
+Returns detection of obscura, yt-dlp, spotdl, ffmpeg, and whether the library is writable.
 
 ### `GET /api/web-search`
-Query params: `q` (1..160 chars), `sources` (comma list from `youtube,spotify,soundcloud`, default `youtube,spotify,soundcloud`), `type` (`"tracks"` default | `"playlists"`; unknown values return `400`).
-Runs Obscura headless browser queries against YouTube (`www.youtube.com/results`), Spotify (`open.spotify.com/search/<query>/tracks`, or `/playlists` when `type=playlists`; YouTube playlist searches add `sp=EgIQAw%3D%3D`), and SoundCloud (`soundcloud.com/search/sounds?q=<query>`) and returns:
-`{ "query": string, "sourcesUsed": string[], "warnings": string[], "results": WebSearchResult[] }`
-where `WebSearchResult` includes `{ "source": "youtube"|"spotify"|"soundcloud", "id", "url", "title", "artist", "album", "durationSecs", "thumbnailUrl", "published", "downloader": "yt-dlp"|"spotdl", "explicit", "kind": "track"|"playlist", "trackCount": number | null }`.
-- `type=tracks` (default) keeps the existing behaviour and emits `kind: "track"`, `trackCount: null`. SoundCloud results are `kind: "track"` with `downloader: "yt-dlp"` and canonical URLs on `soundcloud.com/<user>/<slug>` (or `on.soundcloud.com` short links); SoundCloud app routes such as `/search`, `/discover`, `/you`, and `/stream` are rejected, and duplicate tracks are removed.
-- `type=playlists` returns up to 16 playlists per source with `kind: "playlist"`, canonical playlist URLs (`youtube.com/playlist?list=…`, `open.spotify.com/playlist/…`), the channel/creator as `artist`, and YouTube `trackCount` when the result exposes a video count. `soundcloud` is accepted in `sources` but contributes no playlist results (SoundCloud playlist downloads are not supported).
-- When more than one source is selected, results are interleaved so each source is represented near the top; the 120-second cache key includes `type`, the ordered source list, and the lowercased query.
-
-### `POST /api/downloads/playlist/preview`
-Read-only playlist preview; writes nothing and works with a read-only library.
-- Body: `{ "url": string }` (must be a supported YouTube/Spotify playlist URL, otherwise `400`).
-- Spotify previews use the public embed expansion (or the authenticated Obscura CDP expansion when Spotify cookies are saved and Obscura is available); YouTube previews require `yt-dlp` (`503` when missing).
-- Returns `200 OK` with the playlist metadata plus normalized entries:
-```json
-{
-  "playlist": {
-    "name": "Playlist name",
-    "source": "youtube",
-    "downloader": "yt-dlp",
-    "url": "https://www.youtube.com/playlist?list=...",
-    "thumbnailUrl": "https://... | null",
-    "count": 24,
-    "totalCount": 120,
-    "truncated": true,
-    "authenticated": false
-  },
-  "tracks": [
-    {
-      "index": 1,
-      "url": "https://www.youtube.com/watch?v=...",
-      "title": "Song",
-      "artist": "Channel / Artist",
-      "durationSecs": 215.4,
-      "thumbnailUrl": "https://... | null",
-      "previewUrl": "https://p.scdn.co/mp3-preview/... | null",
-      "source": "youtube",
-      "downloader": "yt-dlp"
-    }
-  ]
-}
-```
-- At most 5000 tracks are returned (`count`); `totalCount` is the source-reported size and `truncated` is true when it exceeds 5000. Spotify durations come from the embed `duration` field (milliseconds) and YouTube durations from yt-dlp seconds.
-- `previewUrl` is the Spotify 30-second MP3 preview from the embed `audioPreview.url` when it is a valid `https://` URL; otherwise `null` (always `null` for YouTube).
-- Spotify per-track `thumbnailUrl` covers are hydrated on preview via the public oEmbed endpoint (`https://open.spotify.com/oembed?url=<track>`), with at most 12 concurrent requests, a 4s per-request timeout, a 6s overall batch timeout, and a bounded in-memory cache. When hydration fails or times out, the playlist-level cover is kept as fallback. Hydration runs only for this preview endpoint; playlist queueing does not call oEmbed.
-
-### `POST /api/downloads`, `GET /api/downloads`, `GET /api/downloads/{id}`, & `DELETE /api/downloads/{id}`
-- `POST /api/downloads`: body `{ "source": "youtube"|"spotify"|"soundcloud", "url": string, "title": string, "artist"?: string, "album"?: string|null, "thumbnailUrl"?: string|null, "downloader"?: "yt-dlp"|"spotdl", "audioFormat"?: "mp3"|"flac"|"opus"|"m4a"|"ogg"|"wav", "autoMatch"?: boolean, "writeFileTags"?: boolean, "organizeFile"?: boolean }`.
-  Validates URL and tool availability (`400` invalid input, `409` read-only library, `503` missing server binary) and returns `202 Accepted` `{ "job": DownloadJob }`.
-  SoundCloud accepts `soundcloud.com/<user>/<slug>` track URLs and `on.soundcloud.com` short links only (`/search`, `/discover`, `/you`, `/stream`, and playlist/set paths are rejected) and always uses `yt-dlp`; requesting `spotdl` returns `400`.
-  Background worker downloads via `yt-dlp` (with `--write-info-json --add-metadata --embed-thumbnail`) or `spotdl`, pulls all extracted metadata + cover artwork, imports & organizes the track into the library, and auto-matches against MusicBrainz/iTunes/Deezer + LRCLIB when `autoMatch` is true. SoundCloud metadata and artwork come from the same yt-dlp info JSON path.
-- `GET /api/downloads`: returns newest 50 jobs `{ "jobs": DownloadJob[] }` where `DownloadJob` includes `{ "id", "source", "downloader", "sourceUrl", "sourceTitle", "sourceArtist", "sourceAlbum", "thumbnailUrl", "audioFormat", "status": "queued"|"downloading"|"importing"|"matching"|"completed"|"failed", "stageMessage", "trackId", "fileRelPath", "extractedMeta", "matchStatus", "matchScore", "matchProvider", "error", "createdAt", "updatedAt", "track": Track | null }`.
-- `GET /api/downloads/{id}` -> `{ "job": DownloadJob }`.
-- `DELETE /api/downloads/{id}` -> removes finished/failed job (`{ "deleted": true, "id" }`, `409` if still running).
-
-### `POST /api/downloads/playlist`
-Expands a public YouTube or Spotify playlist and queues one normal download job per track, reusing the single-track pipeline. Supports queueing only a selected subset without re-scraping. SoundCloud playlist/set URLs are not supported (single SoundCloud tracks use `POST /api/downloads`).
-- Request body:
-  ```json
-  {
-    "url": "https://...",
-    "audioFormat"?: "mp3"|"flac"|"opus"|"m4a"|"ogg"|"wav",
-    "autoMatch"?: boolean,
-    "writeFileTags"?: boolean,
-    "organizeFile"?: boolean,
-    "tracks"?: [{ "url": string, "title"?: string, "artist"?: string, "thumbnailUrl"?: string, "downloader"?: "yt-dlp"|"spotdl" }],
-    "playlistName"?: string,
-    "selectedUrls"?: string[]
-  }
-  ```
-- URL detection: `open.spotify.com` playlist URLs (including `/intl-xx/playlist/<id>`); YouTube `youtube.com`, `www.youtube.com`, `music.youtube.com`, and `youtu.be` URLs that include a non-empty `list` query parameter (`watch?list=…` or `/playlist?list=…`). Spotify track/album URLs and YouTube watch URLs without `list` are rejected with `400` (`"Only playlist URLs are supported"`).
-- **`tracks` provided and non-empty:** validates each track URL against the playlist source (`youtube` → watch/shorts/youtu.be; `spotify` → track URLs), deduplicates by canonical URL, and enqueues only those tracks immediately without re-scraping the playlist. Capped at 5000 input tracks. `downloader` may be overridden per track (`yt-dlp`/`spotdl`; YouTube tracks require `yt-dlp`); the album name is `playlistName` or `"Selected Tracks"`.
-- **`selectedUrls` provided and non-empty:** expands the playlist with the normal path and keeps only entries whose canonical URL is selected (`400` when none match).
-- Otherwise expands and enqueues all entries (existing behaviour).
-- Spotify expansion reads the public embed page (`https://open.spotify.com/embed/playlist/<id>`) and its `__NEXT_DATA__` payload; no Spotify API key is required. When saved Spotify cookies are present and Obscura is installed, expansion also runs an authenticated loopback CDP browser session (`obscura serve`) to load the full virtualized playlist (up to 5000 tracks), merging `previewUrl` from the public embed and falling back to the embed if the authenticated result is unavailable or shorter. YouTube expansion runs `yt-dlp --flat-playlist --dump-single-json` (120s timeout).
-- `playlist.authenticated` is `true` only for playlists expanded through that authenticated Spotify CDP session. Successful Spotify expansions are cached for 5 minutes (32 playlists max) and the cache is cleared whenever the Spotify cookies change.
-- At most **5000** tracks are expanded per playlist (`MAX_PLAYLIST_TRACKS`, playlist-end / track list truncation); canonical track URLs are deduplicated while preserving playlist order. Unplayable Spotify tracks and null/missing YouTube entries are skipped.
-- Validates the library, provider(s), and required tool (`tracks` selections validate providers but defer binary probing to the worker) and returns `202 Accepted`:
-```json
-{
-  "playlist": { "source": "youtube" | "spotify", "name": "Playlist name", "count": 12 },
-  "jobs": [DownloadJob]
-}
-```
-- Errors: `400` invalid/unsupported URL, mismatched track URL, invalid downloader override, oversized selection, empty playlist source or no matching selected URLs; `409` read-only library; `503` required server tool missing; `502` upstream expansion failure (Spotify embed fetch/parse or yt-dlp exit error).
+Query params: `q` (ordinary text: 1..160 printable characters), `sources` (comma-separated; default `youtube,spotify,soundcloud`), and `type` (`tracks` or `playlists`). Ordinary searches use Obscura and retain their existing source/type filters and cache behavior. A supported YouTube, Spotify, or SoundCloud track URL in `q` instead performs an exact metadata lookup before text-length, source/type, browser-tool, or text-cache branching; full provider URLs may be up to 4096 bytes. URL mode derives the provider from the link regardless of the selected filters and returns the existing `{query,sourcesUsed,warnings,results}` envelope with one `kind:"track"` result on success. It supports common YouTube watch/short/live/embed links, Spotify localized track URLs and `spotify:track:` URIs, SoundCloud desktop/mobile permalinks, and allowlisted `spotify.link`/`on.soundcloud.com` HTTP redirects (at most four hops, same provider only), including Spotify's allowlisted `spotify.app.link` intermediary and exact web-destination action on its share page. A specific YouTube video wins over an accompanying playlist parameter. Tracking parameters are removed from canonical track URLs; SoundCloud private-link path tokens are retained. YouTube/SoundCloud results use `yt-dlp`; Spotify results use `spotdl`. Metadata includes title, artist/channel, portable canonical URL, and optional artwork, duration, publication date, or explicit flag when available. Unavailable/private/restricted metadata, unsafe redirects, or expired short links without an exact destination return an error with no fuzzy-search fallback. Lookup performs no downloads or persistent writes, limits metadata responses to 2 MiB, and has a 20-second overall timeout. Playlist-only links and ordinary playlist searches retain the existing path; playlist search results can include `kind:"playlist"` and track counts, with SoundCloud using `yt-dlp`.
+### `POST /api/downloads`, `GET /api/downloads/{id}`, & `DELETE /api/downloads/{id}`
+Downloads tracks from YouTube, Spotify, or SoundCloud URLs using yt-dlp (SoundCloud only) or spotdl. Background workers download via --write-info-json and --add-metadata (yt-dlp), extract metadata + cover artwork, import into the library, auto-match against MusicBrainz/iTunes/Deezer/LRCLib when autoMatch is true, and organize based on user settings. Returns job status with message: queued/downloading/importing/matching/completed/failed.
 
 ### `GET`, `PUT`, & `DELETE /api/downloads/cookies`
-Manages a server-side Netscape-format YouTube `cookies.txt` used by both `yt-dlp` (`--cookies`) and `spotdl` (`--cookie-file`) to bypass headless YouTube bot checks. Contents are never returned.
-- `GET` -> `{ "present": boolean, "updatedAt": number | null, "bytes": number | null, "pairingToken": string }` (`updatedAt` is Unix seconds; both time/size null when absent). `pairingToken` is a lazily generated 32-char hex secret used by the browser extension and the Settings UI; it is stored in `<data>/download-cookie-token.txt` with `0600` permissions.
-- `PUT` body `{ "content": string }` -> validates Netscape format (at least one 7-field tab-separated, non-comment line; max 1 MiB), stores atomically with `0600` permissions, returns the same status object. `400` with `{ "error": ... }` on invalid content.
-- `DELETE` -> removes the stored cookie file and returns the same status object (`present: false`).
-- `PUT` and `DELETE` require the header `X-Hitori-Cookie-Token: <pairingToken>`; missing or invalid returns `401` `{ "error": "Invalid or missing cookie pairing token" }`. `GET` is unauthenticated.
-- The companion Chrome/Edge extension in `extensions/hitori-cookie-sync/` reads `*.youtube.com` cookies and pushes them through this endpoint with the pairing token.
+Manages a server-side Netscape-format cookies.txt used by yt-dlp and spotdl for headless YouTube access. Contents are never returned; the pairing token is stored atomically with 0600 permissions.
 
 ### `GET`, `PUT`, & `DELETE /api/downloads/spotify-cookies`
-Manages `<data>/spotify-cookies.json`, a normalized JSON cookie array used by the authenticated Obscura CDP Spotify playlist expansion. Contents are never returned.
-- `GET` -> `{ "present": boolean, "updatedAt": number | null, "bytes": number | null, "cookieCount": number, "hasAuthCookie": boolean, "pairingToken": string }`. `hasAuthCookie` is true only when a cookie named `sp_dc` has a non-empty trimmed value. `pairingToken` is the same lazy 32-char hex token used by `/api/downloads/cookies` (`X-Hitori-Cookie-Token`).
-- `PUT` accepts either:
-  - `{ "cookies": Cookie[] }` — browser-extension JSON cookie objects, or
-  - `{ "content": string }` — a raw JSON cookie array string or a Netscape `cookies.txt` file.
-  Only cookies whose domain is `spotify.com` or `*.spotify.com` (leading `.` stripped, case-insensitive) and that have a non-empty `name` are kept. `sameSite` normalizes to `"None" | "Lax" | "Strict"`, `path` defaults to `/`, and `secure`/`httpOnly`/`hostOnly` are booleans. `expires` is a Unix timestamp or `null` for session cookies. Zero valid cookies returns `400`; payloads over 256 KiB return `413`. The normalized array is written atomically with `0600` permissions and clears the Spotify playlist cache.
-- `DELETE` removes the file (ignoring `NotFound`), clears the Spotify playlist cache, and returns the empty status object.
-- `PUT` and `DELETE` require `X-Hitori-Cookie-Token: <pairingToken>`; missing or invalid returns `401`.
+Manages normalized JSON cookie array for authenticated Obscura CDP Spotify playlist expansion. The pairings with `/downloads/cookies` share the same lazy-generated 32-char hex token stored in download-cookie-token.txt (0600).
 
-## Internet Radio
-
-Bookmarked internet-radio stations with playlist import and ICY now-playing metadata.
-
-### `Station` Object
-```json
-{
-  "id": 1,
-  "name": "Radio One",
-  "url": "https://stream.example/live",
-  "genre": "Electronic",
-  "logoUrl": "https://example/logo.png",
-  "createdAt": 1700000000,
-  "lastPlayedAt": 1700000100,
-  "playCount": 3
-}
-```
-`genre`, `logoUrl`, and `lastPlayedAt` are `null` when unset. `createdAt` and `lastPlayedAt` are Unix seconds. Only `http`/`https` stream URLs are accepted.
-
-### `GET /api/radio`
-Returns `{ "stations": Station[] }`, sorted case-insensitively by name.
-
-### `POST /api/radio`
-Body `{ "url": string, "name"?: string, "genre"?: string, "logoUrl"?: string }`. When `name` is omitted or blank it defaults to the URL host (without a leading `www.`). Returns `201` with `{ "station": Station }`.
-- `400` when the URL is missing/invalid or the name is not 1-200 characters.
-- `409` when the URL is already bookmarked.
-
-### `POST /api/radio/import`
-Body `{ "url": string }`. Fetches the URL (10s timeout, maximum 512 KB) and imports the stations it describes. Returns `{ "stations": Station[], "imported": number, "skipped": number }`, where `stations` are the newly created entries and `skipped` counts invalid entries, duplicates, and entries beyond the 200-entry cap.
-- Detects M3U/M3U8 (`#EXTM3U`, `#EXTINF:<secs>,<name>` followed by a stream URL) and PLS (`[playlist]`, `FileN=`, `TitleN=`). Relative stream URLs are resolved against the playlist URL.
-- When the response is a single direct stream URL/body with no playlist markers (or an audio content type), one station is created named from the URL host.
-- Only valid `http`/`https` URLs are inserted; URLs already in the library are skipped. At most 200 stations are imported per request.
-- Errors: `400` invalid URL or no stream URLs found; `502` upstream fetch failure, timeout, or a playlist larger than 512 KB.
-
-### `PATCH /api/radio/{id}`
-Body `{ "name"?: string, "genre"?: string|null, "logoUrl"?: string|null }`. Updates only the supplied fields; `null` clears `genre`/`logoUrl`. Returns `{ "station": Station }` (`400` invalid name, `404` unknown station).
-
-### `DELETE /api/radio/{id}`
-Removes the bookmark and returns `{ "deleted": true, "id": number }` (`404` when absent).
-
-### `POST /api/radio/{id}/played`
-Increments `playCount` and sets `lastPlayedAt` to the current Unix time. Returns `{ "station": Station }`.
-
-### `GET /api/radio/{id}/metadata`
-Returns `{ "title": string|null, "artist": string|null, "streamTitle": string|null }` by reconnecting to the station with `Icy-MetaData: 1` and `User-Agent: Hitori/0.1`, reading `icy-metaint`, then the ICY metadata block and its `StreamTitle='...';` field.
-- `Artist - Title` stream titles are split into `artist`/`title`; otherwise both are `null` and only `streamTitle` is set.
-- Responses are cached in memory per station for 15 seconds (including empty results). `502`-style network failures/timeouts degrade to all-null metadata rather than an error.
-- HLS stations (`.m3u8`) have no ICY metadata and return all-null values immediately.
-- `404` when the station does not exist.
-
+### `GET`, `PUT`, & `DELETE /api/radio/{id}`
+Radio bookmarking and metadata retrieval via ICY metadata parsing over stream connections. Returns title, artist, stream title for each station with cached per-station results.

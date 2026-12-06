@@ -6,6 +6,10 @@ pub struct Config {
     pub library_dir: PathBuf,
     pub bind: String,
     pub public_url: Option<String>,
+    pub auth_setup_code: Option<String>,
+    pub auth_secure_cookie: bool,
+    pub mediabridge_url: Option<String>,
+    pub mediabridge_name: String,
     pub cast_hosts: String,
     pub cast_python: String,
     pub cast_script: String,
@@ -52,11 +56,18 @@ impl Config {
                 }
             }
         };
+        let public_url = env_opt("HITORI_PUBLIC_URL").map(|u| u.trim_end_matches('/').to_string());
+        let auth_secure_cookie = matches!(env_opt("HITORI_SECURE_COOKIE").as_deref(), Some("1" | "true"))
+            || public_url.as_deref().is_some_and(|url| url.starts_with("https://"));
         Self {
             data_dir,
             library_dir: PathBuf::from(env_opt("HITORI_LIBRARY").unwrap_or_else(|| "/music".into())),
             bind: env_opt("HITORI_BIND").unwrap_or_else(|| "0.0.0.0:8100".into()),
-            public_url: env_opt("HITORI_PUBLIC_URL").map(|u| u.trim_end_matches('/').to_string()),
+            public_url,
+            auth_setup_code: env_opt("HITORI_SETUP_CODE"),
+            auth_secure_cookie,
+            mediabridge_url: env_opt("HITORI_MEDIABRIDGE_URL"),
+            mediabridge_name: env_opt("HITORI_MEDIABRIDGE_NAME").unwrap_or_else(|| "MediaBridge".into()),
             cast_hosts: env_opt("HITORI_CAST_HOSTS").unwrap_or_default(),
             cast_python: env_opt("HITORI_CAST_PYTHON")
                 .unwrap_or_else(|| "/opt/hitori-cast/bin/python".into()),
@@ -88,6 +99,10 @@ impl Config {
             library_dir,
             bind: "127.0.0.1:0".into(),
             public_url: None,
+            auth_setup_code: None,
+            auth_secure_cookie: false,
+            mediabridge_url: None,
+            mediabridge_name: "MediaBridge".into(),
             cast_hosts: String::new(),
             cast_python: "/nonexistent/python".into(),
             cast_script: "/nonexistent/cast.py".into(),

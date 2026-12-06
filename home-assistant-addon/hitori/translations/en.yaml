@@ -15,6 +15,14 @@ configuration:
     name: Chromecast hosts (optional)
     description: >-
       Optional comma-separated IP addresses of Chromecast devices when automatic mDNS discovery does not reach across VLANs/subnets.
+  audiomuse_enabled:
+    name: Embedded AudioMuse-AI
+    description: >-
+      Run AudioMuse-AI locally inside the Hitori container to automatically analyze your music library in the background, generate recommended songs & automatic playlists on the Overview page, and enrich Wrapped stats.
+  audiomuse_url:
+    name: External AudioMuse-AI URL (optional)
+    description: >-
+      Leave blank to use the built-in local AudioMuse-AI instance. Set only if you want to connect to a separate external AudioMuse-AI server instead.
   log_level:
     name: Log level
     description: Controls Hitori server logging verbosity.

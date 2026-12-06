@@ -52,6 +52,10 @@ class DownloadsStore {
 		return this.jobs.filter((job) => FINISHED_STATUSES.includes(job.status));
 	}
 
+	get completedJobs() {
+		return this.jobs.filter((job) => job.status === 'completed');
+	}
+
 	get hasFinished() {
 		return this.finishedCount > 0;
 	}
@@ -147,7 +151,7 @@ class DownloadsStore {
 	}
 
 	async clearFinished(): Promise<number> {
-		const ids = this.finishedJobs.map((job) => job.id);
+		const ids = this.completedJobs.map((job) => job.id);
 		if (!ids.length) return 0;
 		const results = await Promise.allSettled(ids.map((id) => api.dismissDownload(id)));
 		const deleted = new Set<string>();

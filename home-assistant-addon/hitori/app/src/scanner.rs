@@ -611,6 +611,9 @@ pub async fn scan_library(app: &AppState) -> Result<ScanReport> {
     } else {
         tracing::warn!("scan: incomplete listing; skipping removal of missing tracks");
     }
+    if report.added > 0 || report.updated > 0 || report.removed > 0 {
+        crate::audiomuse::notify_library_changed(app);
+    }
     Ok(report)
 }
 

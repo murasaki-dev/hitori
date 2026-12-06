@@ -85,7 +85,12 @@
 	let tab = $state<Tab>(initialTab);
 	let tracks = $state<Track[]>([]);
 	let trackTotal = $state(0);
-	let trackLimit = $state(500);
+	const TRACK_PAGE_SIZE = 500;
+	let trackLimit = $state(TRACK_PAGE_SIZE);
+	let nextTrackOffset = $state(0);
+	let loadingMoreTracks = $state(false);
+	let trackPageError = $state('');
+	let trackQueryKey = '';
 	let albums = $state<Album[]>([]);
 	let artists = $state<Artist[]>([]);
 	let folders = $state<Folder[]>([]);
@@ -556,7 +561,23 @@
 		}
 	}
 
-	async function refreshCurrent(options: { silent?: boolean } = {}) {
+		function trackQuery() {
+		return {
+			q: q.trim() || undefined,
+			genre: genre || undefined,
+			format: format || undefined,
+			tag: tag || undefined,
+			sort: trackSortParam()
+		};
+	}
+
+	function loadMoreTracks() {
+		if (refreshAbort || tab !== 'tracks' || view !== 'list' || nextTrackOffset >= trackTotal ||
+			trackQueryKey !== JSON.stringify(trackQuery())) return;
+		void refreshCurrent({ appendTracks: true });
+	}
+
+	async function refreshCurrent(options: { silent?: boolean; appendTracks?: boolean } = {}) {
 		if (selectedAlbum) {
 			await loadAlbumDetail();
 			return;
@@ -571,23 +592,35 @@
 		const controller = new AbortController();
 		refreshAbort = controller;
 
-		if (!options.silent) loading = true;
+		if (!options.silent && !options.appendTracks) loading = true;
+		loadingMoreTracks = Boolean(options.appendTracks);
+		trackPageError = '';
 		error = '';
 		try {
 			if (targetTab === 'tracks') {
-				const result = await api.tracks(
-					{
-						q: q.trim() || undefined,
-						genre: genre || undefined,
-						format: format || undefined,
-						tag: tag || undefined,
-						sort: trackSortParam(),
-						limit: trackLimit
-					},
-					controller.signal
-				);
-				if (token !== refreshToken || controller.signal.aborted) return;
-				tracks = result.tracks;
+				const query = trackQuery();
+				const queryKey = JSON.stringify(query);
+				const offset = options.appendTracks ? nextTrackOffset : 0;
+				const result = await api.tracks({
+					...query,
+					limit: view === 'list' ? TRACK_PAGE_SIZE : trackLimit,
+					offset
+				}, controller.signal);
+				if (token !== refreshToken || controller.signal.aborted ||
+					queryKey !== JSON.stringify(trackQuery()) || (options.appendTracks && view !== 'list')) return;
+				if (options.appendTracks) {
+					const seen = new Set(tracks.map((track) => track.id));
+					const appended = result.tracks.filter((track) => {
+						if (seen.has(track.id)) return false;
+						seen.add(track.id);
+						return true;
+					});
+					tracks = [...tracks, ...appended];
+				} else {
+					tracks = result.tracks;
+				}
+				trackQueryKey = queryKey;
+				nextTrackOffset = result.tracks.length ? result.offset + result.tracks.length : result.total;
 				trackTotal = result.total;
 			} else if (targetTab === 'albums') {
 				const result = await api.albums(
@@ -622,10 +655,15 @@
 			}
 		} catch (caught) {
 			if (token !== refreshToken || isAbortError(caught, controller)) return;
-			error = caught instanceof Error ? caught.message : 'Could not load the library';
+			if (options.appendTracks) {
+				trackPageError = caught instanceof Error ? caught.message : 'Could not load more tracks';
+			} else {
+				error = caught instanceof Error ? caught.message : 'Could not load the library';
+			}
 		} finally {
 			if (token === refreshToken) {
 				loading = false;
+				loadingMoreTracks = false;
 				if (refreshAbort === controller) refreshAbort = null;
 			}
 		}
@@ -811,10 +849,6 @@
 		}
 	}
 
-	function playTrackList(list: Track[], track: Track) {
-		const index = Math.max(0, list.findIndex((item) => item.id === track.id));
-		void player.playTracks(list, index);
-	}
 
 	async function playAlbum(album: Album) {
 		try {
@@ -878,11 +912,6 @@
 
 	function addArtistToQueue() {
 		if (artistTracks.length) player.addToQueue(artistTracks);
-	}
-
-	function playAlbumFrom(track: Track) {
-		const index = Math.max(0, albumTracks.findIndex((item) => item.id === track.id));
-		void player.playTracks(albumTracks, index);
 	}
 </script>
 
@@ -1220,7 +1249,7 @@
 				{#if albumDiscs.length > 1}<h3>Disc {disc}</h3>{/if}
 				<TrackTable
 					tracks={discTracks}
-					onplay={playAlbumFrom}
+					onplay={(track) => player.playSingleTrack(track)}
 					onmenu={openMenu}
 					showAlbum={false}
 					showFormat
@@ -1282,7 +1311,7 @@
 			<div class="sectionline"><h2>Top tracks</h2></div>
 			<TrackTable
 				tracks={artistTracks}
-				onplay={(track, index) => player.playTracks(artistTracks, index)}
+				onplay={(track) => player.playSingleTrack(track)}
 				onmenu={openMenu}
 				showFormat
 				selectable
@@ -1467,14 +1496,14 @@
 		<div class="emptystate"><Disc3 size={22} /><strong>No tracks found</strong><span>Try a different search, filter, or scan your library.</span></div>
 	{:else if view === 'grid'}
 		<div class="cardgrid" style="--library-card-width:{cardSize}px">
-			{#each tracks as track, index (track.id)}
+			{#each tracks as track (track.id)}
 				<article
 					class="librarycard"
 					oncontextmenu={(event) => openMenu(event, track)}
 				>
 					<div class="coverwrap">
 						<Cover src={track.artworkUrl} alt={`${track.album} cover`} />
-						<button class="coveropen" type="button" aria-label={`Play ${track.title}`} onclick={() => player.playTracks(tracks, index)}></button>
+						<button class="coveropen" type="button" aria-label={`Play ${track.title}`} onclick={() => player.playSingleTrack(track)}></button>
 						<button
 							class="quickplay queuefloat"
 							type="button"
@@ -1484,7 +1513,7 @@
 						>
 							<ListPlus size={14} />
 						</button>
-						<button class="quickplay" type="button" aria-label={`Play ${track.title}`} onclick={() => player.playTracks(tracks, index)}>
+						<button class="quickplay" type="button" aria-label={`Play ${track.title}`} onclick={() => player.playSingleTrack(track)}>
 							<Play size={14} />
 						</button>
 					</div>
@@ -1513,7 +1542,7 @@
 	{:else}
 		<TrackTable
 			tracks={tracks}
-			onplay={(track, index) => player.playTracks(tracks, index)}
+			onplay={(track) => player.playSingleTrack(track)}
 			onmenu={openMenu}
 			selectable
 			selected={selectedIds}
@@ -1524,21 +1553,15 @@
 				void refreshCurrent();
 			}}
 		/>
-		{#if trackTotal > tracks.length}
+		{#if nextTrackOffset < trackTotal}
 			<div class="pageactions" style="justify-content:flex-start;margin-top:8px">
-				<button
-					class="outlined"
-					type="button"
-					onclick={() => {
-						trackLimit = Math.min(5000, trackLimit + 500);
-						void refreshCurrent();
-					}}
-				>
-					Load more tracks
+				<button class="outlined" type="button" onclick={loadMoreTracks} disabled={loadingMoreTracks}>
+					{loadingMoreTracks ? 'Loading tracks…' : 'Load more tracks'}
 				</button>
-				<span class="muted" style="font-size:10.5px">
+				<span class="muted" style="font-size:10.5px" aria-live="polite">
 					Showing {tracks.length} of {formatCount(trackTotal)}
 				</span>
+				{#if trackPageError}<span role="alert">{trackPageError}</span>{/if}
 			</div>
 		{/if}
 	{/if}
@@ -1591,7 +1614,7 @@
 	{:else if folderTracks.length}
 		<TrackTable
 			tracks={folderTracks}
-			onplay={(track, index) => player.playTracks(folderTracks, index)}
+			onplay={(track) => player.playSingleTrack(track)}
 			onmenu={openMenu}
 			selectable
 			selected={selectedIds}

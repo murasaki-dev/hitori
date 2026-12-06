@@ -348,7 +348,6 @@ pub async fn fetch_artwork(app: &AppState, artist: &str, album: &str) -> Option<
     }
     // 2) MusicBrainz + Cover Art Archive
     if use_mb {
-        app.limiter.wait().await;
         let query = if unknown_artist {
             format!("release:\"{album}\"")
         } else {
@@ -359,7 +358,7 @@ pub async fn fetch_artwork(app: &AppState, artist: &str, album: &str) -> Option<
             &[("query", query.as_str())],
         )
         .ok()?;
-        let resp = app.http.get(url).send().await.ok()?;
+        let resp = app.musicbrainz_get(url).await.ok()?;
         if !resp.status().is_success() {
             return None;
         }

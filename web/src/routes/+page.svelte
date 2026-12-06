@@ -9,6 +9,7 @@
 		Play,
 		RefreshCw,
 		Shuffle,
+		Sparkles,
 		Users
 	} from 'lucide-svelte';
 	import { goto } from '$app/navigation';
@@ -16,6 +17,8 @@
 		api,
 		type Album,
 		type LibraryStatus,
+		type RecommendationStatus,
+		type RecommendedPlaylistSummary,
 		type Stats,
 		type Track
 	} from '$lib/stores/api';
@@ -26,15 +29,22 @@
 	import { ui } from '$lib/stores/ui.svelte';
 	import { formatCount, formatDurationLong, formatTime } from '$lib/format';
 	import Cover from '$lib/components/Cover.svelte';
+	import PlaylistCover from '$lib/components/PlaylistCover.svelte';
+	import AutomaticPlaylistModal from '$lib/components/AutomaticPlaylistModal.svelte';
 
 	let status = $state<LibraryStatus | null>(null);
 	let albums = $state<Album[]>([]);
 	let recent = $state<Track[]>([]);
 	let stats = $state<Stats | null>(null);
+	let recStatus = $state<RecommendationStatus | null>(null);
+	let autoPlaylists = $state<RecommendedPlaylistSummary[]>([]);
+	let recommendedTracks = $state<Track[]>([]);
 	let suggestedPool = $state<Track[]>([]);
 	let suggestionIndex = $state(0);
+	let selectedPlaylist = $state<RecommendedPlaylistSummary | null>(null);
 	let loading = $state(true);
 	let scanning = $state(false);
+	let refreshingRecs = $state(false);
 
 	const tz = () => new Date().getTimezoneOffset();
 
@@ -71,15 +81,25 @@
 	async function loadAll(showLoading = true) {
 		if (showLoading) loading = true;
 		try {
-			const [statusResult, albumResult, recentResult] = await Promise.all([
+			const [statusResult, albumResult, recentResult, recResult] = await Promise.all([
 				api.library(),
 				api.albums({ sort: 'added_desc' }),
-				api.tracks({ sort: 'last_played_desc', limit: 14 })
+				api.tracks({ sort: 'last_played_desc', limit: 14 }),
+				api.recommendations().catch(() => null)
 			]);
 			status = statusResult;
 			albums = albumResult.albums;
 			recent = recentResult.tracks;
 			libraryStore.status = statusResult;
+			if (recResult) {
+				recStatus = recResult.status;
+				autoPlaylists = recResult.playlists;
+				recommendedTracks = recResult.recommendedTracks;
+				if (!suggestedPool.length && recResult.recommendedTracks.length) {
+					suggestedPool = recResult.recommendedTracks;
+					suggestionIndex = 0;
+				}
+			}
 			if (!suggestedPool.length) void loadSuggestions();
 			try {
 				stats = await api.stats('all', tz());
@@ -112,6 +132,33 @@
 		else void loadSuggestions();
 	}
 
+	async function refreshRecommendations() {
+		if (refreshingRecs) return;
+		refreshingRecs = true;
+		try {
+			await api.refreshRecommendations();
+			toast.push('Refreshing recommendations in the background…');
+			await new Promise((resolve) => setTimeout(resolve, 1800));
+			const recResult = await api.recommendations();
+			recStatus = recResult.status;
+			autoPlaylists = recResult.playlists;
+			recommendedTracks = recResult.recommendedTracks;
+		} catch (error) {
+			toast.error(error instanceof Error ? error.message : 'Could not refresh recommendations');
+		} finally {
+			refreshingRecs = false;
+		}
+	}
+
+	async function playAutoPlaylist(pl: RecommendedPlaylistSummary) {
+		try {
+			const detail = await api.recommendationPlaylist(pl.id);
+			if (detail.tracks.length) await player.playTracks(detail.tracks, 0);
+		} catch (error) {
+			toast.error(error instanceof Error ? error.message : 'Could not play this mix');
+		}
+	}
+
 	async function scanLibrary() {
 		if (scanning) return;
 		scanning = true;
@@ -132,12 +179,6 @@
 		} finally {
 			scanning = false;
 		}
-	}
-
-	function playRecent(track: Track) {
-		const queue = recentlyPlayed.length ? recentlyPlayed : recent;
-		const index = Math.max(0, queue.findIndex((item) => item.id === track.id));
-		void player.playTracks(queue, index);
 	}
 
 	async function playAlbum(album: Album) {
@@ -200,7 +241,9 @@
 							</div>
 						{/if}
 						<div class="herotext">
-							<span class="eyebrow">SUGGESTED FOR YOU</span>
+							<span class="eyebrow">
+								{recStatus?.reachable && recommendedTracks.length ? 'PICKED BY AUDIOMUSE-AI' : 'SUGGESTED FOR YOU'}
+							</span>
 							<h2>{suggestedTrack?.title ?? heroAlbum?.album ?? 'Hitori'}</h2>
 							<p>
 								{#if suggestedTrack}
@@ -220,7 +263,7 @@
 						<button
 							class="filled"
 							type="button"
-							onclick={() => player.playTrack(suggestedTrack)}
+							onclick={() => player.playSingleTrack(suggestedTrack)}
 						>
 							<Play size={14} /> Play now
 						</button>
@@ -241,7 +284,7 @@
 						</button>
 					{/if}
 					<button class="outlined" type="button" onclick={nextSuggestion}>
-						<Shuffle size={14} /> Shuffle another
+						<Shuffle size={14} /> Next pick
 					</button>
 					<button class="outlined" type="button" onclick={() => goto('/library')}>
 						Browse library
@@ -274,21 +317,85 @@
 		</div>
 	</div>
 
-	<div class="sectionline">
-		<h2>Recently played</h2>
-		<a class="textbtn" href="/stats">View stats</a>
-	</div>
-	{#if recentlyPlayed.length}
-		<div class="cardgrid" style="--library-card-width:150px">
-			{#each recentlyPlayed as track (track.id)}
-				<article class="librarycard" oncontextmenu={(event) => ui.openTrackMenu(track, event)}>
+	{#if !isEmpty && autoPlaylists.length}
+		<div class="sectionline">
+			<div class="shelf-heading">
+				<h2><Sparkles size={15} class="shelf-sparkle" /> Made for you</h2>
+				{#if recStatus?.analyzing}
+					<span class="pill shelf-pill accent">AudioMuse analyzing…</span>
+				{:else if recStatus?.reachable}
+					<span class="pill shelf-pill ok">AudioMuse-AI</span>
+				{/if}
+			</div>
+			<div class="shelf-actions">
+				<button
+					class="textbtn"
+					type="button"
+					onclick={refreshRecommendations}
+					disabled={refreshingRecs}
+					title="Refresh automatic playlists"
+				>
+					<RefreshCw size={12} class={refreshingRecs ? 'spin' : ''} /> Refresh
+				</button>
+				<a class="textbtn" href="/playlists">All playlists</a>
+			</div>
+		</div>
+		<div class="netflix-row" role="region" aria-label="Made for you automatic playlists">
+			{#each autoPlaylists as pl (pl.id)}
+				<article class="librarycard playlistcard netflix-card">
+					<div class="coverwrap">
+						<PlaylistCover previews={pl.previewArtworks} alt={`${pl.title} cover`} />
+						<button
+							class="coveropen"
+							type="button"
+							aria-label={`Open ${pl.title}`}
+							onclick={() => (selectedPlaylist = pl)}
+						></button>
+						{#if pl.reason}
+							<span class="reason-badge">{pl.reason}</span>
+						{/if}
+						<button
+							class="quickplay"
+							type="button"
+							aria-label={`Play ${pl.title}`}
+							onclick={() => playAutoPlaylist(pl)}
+						>
+							<Play size={14} />
+						</button>
+					</div>
+					<strong>{pl.title}</strong>
+					<small title={pl.subtitle}>
+						{pl.trackCount} tracks · {formatTime(pl.durationSecs)}
+					</small>
+				</article>
+			{/each}
+		</div>
+	{/if}
+
+	{#if !isEmpty && recommendedTracks.length}
+		<div class="sectionline">
+			<h2>Recommended for you</h2>
+			<button
+				class="textbtn"
+				type="button"
+				onclick={() => player.playTracks(recommendedTracks, 0)}
+			>
+				<Play size={12} /> Play all
+			</button>
+		</div>
+		<div class="netflix-row tracks-row" role="region" aria-label="Recommended tracks">
+			{#each recommendedTracks as track (track.id)}
+				<article
+					class="librarycard netflix-track-card"
+					oncontextmenu={(event) => ui.openTrackMenu(track, event)}
+				>
 					<div class="coverwrap">
 						<Cover src={track.artworkUrl} alt={`${track.album} cover`} />
 						<button
 							class="coveropen"
 							type="button"
 							aria-label={`Play ${track.title}`}
-							onclick={() => playRecent(track)}
+							onclick={() => player.playSingleTrack(track)}
 						></button>
 						<button
 							class="iconbtn cardmenu"
@@ -303,7 +410,48 @@
 							class="quickplay"
 							type="button"
 							aria-label={`Play ${track.title}`}
-							onclick={() => playRecent(track)}
+							onclick={() => player.playSingleTrack(track)}
+						>
+							<Play size={14} />
+						</button>
+					</div>
+					<strong>{track.title}</strong>
+					<small>{track.artist} · {formatTime(track.durationSecs)}</small>
+				</article>
+			{/each}
+		</div>
+	{/if}
+
+	<div class="sectionline">
+		<h2>Recently played</h2>
+		<a class="textbtn" href="/stats">View Wrapped & stats</a>
+	</div>
+	{#if recentlyPlayed.length}
+		<div class="cardgrid" style="--library-card-width:150px">
+			{#each recentlyPlayed as track (track.id)}
+				<article class="librarycard" oncontextmenu={(event) => ui.openTrackMenu(track, event)}>
+					<div class="coverwrap">
+						<Cover src={track.artworkUrl} alt={`${track.album} cover`} />
+						<button
+							class="coveropen"
+							type="button"
+							aria-label={`Play ${track.title}`}
+							onclick={() => player.playSingleTrack(track)}
+						></button>
+						<button
+							class="iconbtn cardmenu"
+							type="button"
+							aria-label={`More actions for ${track.title}`}
+							title="Track actions"
+							onclick={(event) => ui.openTrackMenu(track, event)}
+						>
+							<MoreVertical size={15} />
+						</button>
+						<button
+							class="quickplay"
+							type="button"
+							aria-label={`Play ${track.title}`}
+							onclick={() => player.playSingleTrack(track)}
 						>
 							<Play size={14} />
 						</button>
@@ -370,3 +518,70 @@
 		</div>
 	{/if}
 {/if}
+
+<AutomaticPlaylistModal
+	playlist={selectedPlaylist}
+	onclose={() => (selectedPlaylist = null)}
+	onsaved={() => void libraryStore.refreshPlaylists()}
+/>
+
+<style>
+	.shelf-heading {
+		display: flex;
+		align-items: center;
+		gap: 8px;
+		flex-wrap: wrap;
+	}
+	.shelf-heading h2 {
+		display: inline-flex;
+		align-items: center;
+		gap: 6px;
+	}
+	.shelf-heading :global(.shelf-sparkle) {
+		color: var(--accent);
+	}
+	.shelf-actions {
+		display: flex;
+		align-items: center;
+		gap: 10px;
+	}
+	.shelf-pill.accent {
+		background: color-mix(in srgb, var(--accent) 18%, transparent);
+		color: var(--accent);
+	}
+	.shelf-pill.ok {
+		background: color-mix(in srgb, var(--ok) 18%, transparent);
+		color: var(--ok);
+	}
+	.netflix-row {
+		display: flex;
+		gap: 14px;
+		overflow-x: auto;
+		padding: 4px 2px 12px;
+		scroll-snap-type: x proximity;
+		scrollbar-width: thin;
+	}
+	.netflix-card {
+		flex: 0 0 184px;
+		scroll-snap-align: start;
+	}
+	.netflix-track-card {
+		flex: 0 0 156px;
+		scroll-snap-align: start;
+	}
+	.reason-badge {
+		position: absolute;
+		top: 8px;
+		left: 8px;
+		z-index: 2;
+		padding: 2px 7px;
+		border-radius: 999px;
+		font-size: 9px;
+		font-weight: 700;
+		letter-spacing: 0.05em;
+		background: rgb(15 12 22 / 0.78);
+		color: var(--accent);
+		backdrop-filter: blur(8px);
+		pointer-events: none;
+	}
+</style>

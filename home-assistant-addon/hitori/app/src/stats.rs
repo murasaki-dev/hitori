@@ -12,7 +12,7 @@ use chrono::{Datelike, Local, NaiveDate, NaiveDateTime, TimeZone, Timelike, Utc}
 use rusqlite::{params, Connection};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 #[derive(Deserialize)]
 pub struct PlayBody {
@@ -222,6 +222,103 @@ pub fn compute_stats(conn: &Connection, range: &str, now: i64, tz: Option<i64>) 
     compute_stats_filtered(conn, &filter, now, tz)
 }
 
+fn split_genres(raw: &str) -> Vec<&str> {
+    raw.split([';', ',', '/'])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+fn compute_streaks(by_date: &BTreeMap<String, Agg>, now: i64, tz: Option<i64>) -> (i64, i64) {
+    let dates: Vec<NaiveDate> = by_date
+        .keys()
+        .filter_map(|d| NaiveDate::parse_from_str(d, "%Y-%m-%d").ok())
+        .collect();
+    if dates.is_empty() {
+        return (0, 0);
+    }
+    let mut longest = 1i64;
+    let mut run = 1i64;
+    for pair in dates.windows(2) {
+        if (pair[1] - pair[0]).num_days() == 1 {
+            run += 1;
+            longest = longest.max(run);
+        } else if (pair[1] - pair[0]).num_days() > 1 {
+            run = 1;
+        }
+    }
+    let today = local_parts(now, tz)
+        .and_then(|(_, _, d)| NaiveDate::parse_from_str(&d, "%Y-%m-%d").ok());
+    let current = match (today, dates.last().copied()) {
+        (Some(t), Some(last)) if (t - last).num_days() <= 1 && (t - last).num_days() >= 0 => {
+            let mut cur = 1i64;
+            for idx in (1..dates.len()).rev() {
+                if (dates[idx] - dates[idx - 1]).num_days() == 1 {
+                    cur += 1;
+                } else {
+                    break;
+                }
+            }
+            cur
+        }
+        _ => 0,
+    };
+    (longest, current)
+}
+
+fn listening_personality(
+    peak_hour: usize,
+    peak_weekday: usize,
+    discovery_score: f64,
+    unique_genres: usize,
+    total_plays: i64,
+) -> (&'static str, &'static str, &'static str) {
+    if total_plays == 0 {
+        return (
+            "Fresh Canvas",
+            "Start listening and Hitori will uncover your sonic personality.",
+            "NEW LISTENER",
+        );
+    }
+    if discovery_score >= 0.72 && unique_genres >= 5 {
+        (
+            "Sonic Explorer",
+            "You roam widely across tracks and genres, always chasing fresh textures over safe repeats.",
+            "EXPLORER",
+        )
+    } else if discovery_score <= 0.30 && total_plays >= 10 {
+        (
+            "Devoted Repeater",
+            "When a song hits right, you live inside it — loyal to the tracks that move you most.",
+            "LOYALIST",
+        )
+    } else if peak_hour >= 22 || peak_hour < 4 {
+        (
+            "Midnight Listener",
+            "Your listening comes alive after dark, turning late hours into your favorite soundtrack.",
+            "NIGHT OWL",
+        )
+    } else if (5..10).contains(&peak_hour) {
+        (
+            "Morning Ritualist",
+            "You set the tone early — starting your days with music before the world wakes up.",
+            "EARLY BIRD",
+        )
+    } else if peak_weekday >= 5 {
+        (
+            "Weekend Marathoner",
+            "You save your deepest listening sessions for unhurried weekend stretches.",
+            "WEEKEND VIBES",
+        )
+    } else {
+        (
+            "Daylight Curator",
+            "Steady daytime sessions with a balanced mix of trusted favorites and new discoveries.",
+            "CURATOR",
+        )
+    }
+}
+
 pub fn compute_stats_filtered(
     conn: &Connection,
     filter: &StatsFilter,
@@ -257,8 +354,11 @@ pub fn compute_stats_filtered(
 
     let mut stmt = conn.prepare(
         "SELECT e.id, e.track_id, e.played_at, e.hour_of_day, e.day_of_week, e.source, e.listened_secs, e.completed,
-                t.title, t.artist, t.album_artist, t.album, a.sha256, a.ext
-         FROM play_events e JOIN tracks t ON t.id = e.track_id LEFT JOIN artworks a ON a.id = t.artwork_id
+                t.title, t.artist, t.album_artist, t.album, a.sha256, a.ext, t.genre, t.year, f.moods
+         FROM play_events e
+         JOIN tracks t ON t.id = e.track_id
+         LEFT JOIN artworks a ON a.id = t.artwork_id
+         LEFT JOIN track_audio_features f ON f.track_id = t.id
          WHERE e.played_at >= ?1 AND e.played_at <= ?2 ORDER BY e.played_at DESC, e.id DESC",
     )?;
     struct Row {
@@ -275,9 +375,16 @@ pub fn compute_stats_filtered(
         album_artist: String,
         album: String,
         art: Option<String>,
+        genre: Option<String>,
+        year: Option<i64>,
+        moods: Vec<String>,
     }
     let rows: Vec<Row> = stmt
         .query_map(params![lower, upper], |r| {
+            let moods_raw: Option<String> = r.get(16)?;
+            let moods: Vec<String> = moods_raw
+                .and_then(|s| serde_json::from_str(&s).ok())
+                .unwrap_or_default();
             Ok(Row {
                 id: r.get(0)?,
                 track_id: r.get(1)?,
@@ -292,6 +399,9 @@ pub fn compute_stats_filtered(
                 album_artist: r.get(10)?,
                 album: r.get(11)?,
                 art: crate::models::artwork_url(r.get(12)?, r.get(13)?),
+                genre: r.get(14)?,
+                year: r.get(15)?,
+                moods,
             })
         })?
         .collect::<Result<_, _>>()?;
@@ -301,9 +411,16 @@ pub fn compute_stats_filtered(
     let mut by_date: BTreeMap<String, Agg> = BTreeMap::new();
     let mut by_month: BTreeMap<String, Agg> = BTreeMap::new();
     let mut tracks: HashMap<i64, (Agg, &Row)> = HashMap::new();
-    let mut artists: HashMap<&str, Agg> = HashMap::new();
+    let mut artists: HashMap<&str, (Agg, Option<&str>)> = HashMap::new();
     let mut albums: HashMap<(&str, &str), (Agg, Option<&str>)> = HashMap::new();
+    let mut genres: HashMap<String, (String, Agg, HashSet<i64>)> = HashMap::new();
+    let mut decades: BTreeMap<i64, Agg> = BTreeMap::new();
+    let mut moods: HashMap<String, Agg> = HashMap::new();
     let (mut total, mut completed, mut secs) = (0i64, 0i64, 0f64);
+    let mut genre_tagged_plays = 0i64;
+    let mut decade_tagged_plays = 0i64;
+    let mut mood_tagged_plays = 0i64;
+
     for r in &rows {
         total += 1;
         secs += r.secs;
@@ -319,20 +436,107 @@ pub fn compute_stats_filtered(
             by_date.entry(d).or_default().add(r.secs);
         }
         tracks.entry(r.track_id).or_insert_with(|| (Agg::default(), r)).0.add(r.secs);
-        artists.entry(r.artist.as_str()).or_default().add(r.secs);
+        let artist_entry = artists
+            .entry(r.artist.as_str())
+            .or_insert_with(|| (Agg::default(), r.art.as_deref()));
+        artist_entry.0.add(r.secs);
+        if artist_entry.1.is_none() && r.art.is_some() {
+            artist_entry.1 = r.art.as_deref();
+        }
         albums
             .entry((r.album_artist.as_str(), r.album.as_str()))
             .or_insert_with(|| (Agg::default(), r.art.as_deref()))
             .0
             .add(r.secs);
+        if let Some(raw_genre) = r.genre.as_deref() {
+            let parts = split_genres(raw_genre);
+            if !parts.is_empty() {
+                genre_tagged_plays += 1;
+                for g in parts {
+                    let key = g.to_lowercase();
+                    let entry = genres
+                        .entry(key)
+                        .or_insert_with(|| (g.to_string(), Agg::default(), HashSet::new()));
+                    entry.1.add(r.secs);
+                    entry.2.insert(r.track_id);
+                }
+            }
+        }
+        if let Some(year) = r.year.filter(|y| (1920..=2099).contains(y)) {
+            decade_tagged_plays += 1;
+            decades.entry((year / 10) * 10).or_default().add(r.secs);
+        }
+        if !r.moods.is_empty() {
+            mood_tagged_plays += 1;
+            for mood in &r.moods {
+                moods.entry(mood.clone()).or_default().add(r.secs);
+            }
+        }
     }
 
     let mut top_tracks: Vec<_> = tracks.into_iter().collect();
     top_tracks.sort_by(|a, b| b.1 .0.plays.cmp(&a.1 .0.plays).then(a.0.cmp(&b.0)));
     let mut top_artists: Vec<_> = artists.into_iter().collect();
-    top_artists.sort_by(|a, b| b.1.plays.cmp(&a.1.plays).then(a.0.cmp(b.0)));
+    top_artists.sort_by(|a, b| b.1 .0.plays.cmp(&a.1 .0.plays).then(a.0.cmp(b.0)));
     let mut top_albums: Vec<_> = albums.into_iter().collect();
     top_albums.sort_by(|a, b| b.1 .0.plays.cmp(&a.1 .0.plays).then(a.0.cmp(&b.0)));
+    let mut top_genres: Vec<_> = genres.into_values().collect();
+    top_genres.sort_by(|a, b| b.1.plays.cmp(&a.1.plays).then(a.0.cmp(&b.0)));
+    let mut top_decades: Vec<_> = decades.into_iter().collect();
+    top_decades.sort_by(|a, b| b.1.plays.cmp(&a.1.plays).then(b.0.cmp(&a.0)));
+    let mut top_moods: Vec<_> = moods.into_iter().collect();
+    top_moods.sort_by(|a, b| b.1.plays.cmp(&a.1.plays).then(a.0.cmp(&b.0)));
+
+    let (longest_streak, current_streak) = compute_streaks(&by_date, now, tz);
+    let active_days = by_date.len() as i64;
+    let avg_daily_secs = if active_days > 0 { secs / active_days as f64 } else { 0.0 };
+    let completion_rate = if total > 0 { completed as f64 / total as f64 } else { 0.0 };
+    let discovery_score = if total > 0 { top_tracks.len() as f64 / total as f64 } else { 0.0 };
+
+    let peak_hour = by_hour
+        .iter()
+        .enumerate()
+        .max_by_key(|(_, a)| a.plays)
+        .filter(|(_, a)| a.plays > 0);
+    let peak_weekday = by_wd
+        .iter()
+        .enumerate()
+        .max_by_key(|(_, a)| a.plays)
+        .filter(|(_, a)| a.plays > 0);
+    let peak_day = by_date
+        .iter()
+        .max_by(|a, b| a.1.plays.cmp(&b.1.plays).then(a.1.secs.total_cmp(&b.1.secs)));
+    let peak_month = by_month
+        .iter()
+        .max_by(|a, b| a.1.plays.cmp(&b.1.plays).then(a.1.secs.total_cmp(&b.1.secs)));
+
+    let (persona_title, persona_desc, persona_badge) = listening_personality(
+        peak_hour.map(|(h, _)| h).unwrap_or(14),
+        peak_weekday.map(|(d, _)| d).unwrap_or(0),
+        discovery_score,
+        top_genres.len(),
+        total,
+    );
+
+    let genre_denom = genre_tagged_plays.max(1) as f64;
+    let decade_denom = decade_tagged_plays.max(1) as f64;
+    let mood_denom = mood_tagged_plays.max(1) as f64;
+
+    let minutes_listened = (secs / 60.0).round() as i64;
+    let total_hours = ((secs / 3600.0) * 10.0).round() / 10.0;
+    let fun_fact = if total == 0 {
+        "Play a few tracks to unlock your personalized Wrapped story.".to_string()
+    } else if let Some((date, agg)) = peak_day {
+        format!(
+            "Your biggest listening day was {} with {} {} ({} min).",
+            date,
+            agg.plays,
+            if agg.plays == 1 { "play" } else { "plays" },
+            (agg.secs / 60.0).round() as i64
+        )
+    } else {
+        format!("You explored {} unique tracks across {} artists.", top_tracks.len(), top_artists.len())
+    };
 
     Ok(json!({
         "range": range_label,
@@ -347,17 +551,79 @@ pub fn compute_stats_filtered(
             "uniqueTracks": top_tracks.len(),
             "uniqueArtists": top_artists.len(),
             "uniqueAlbums": top_albums.len(),
+            "uniqueGenres": top_genres.len(),
+            "activeDays": active_days,
+            "avgDailySecs": avg_daily_secs,
         },
         "topTracks": top_tracks.iter().take(10).map(|(id, (a, r))| json!({
             "trackId": id, "title": r.title, "artist": r.artist, "album": r.album,
             "artworkUrl": r.art, "plays": a.plays, "listenedSecs": a.secs,
         })).collect::<Vec<_>>(),
-        "topArtists": top_artists.iter().take(10).map(|(n, a)| json!({
-            "artist": n, "plays": a.plays, "listenedSecs": a.secs,
+        "topArtists": top_artists.iter().take(10).map(|(n, (a, art))| json!({
+            "artist": n, "artworkUrl": art, "plays": a.plays, "listenedSecs": a.secs,
         })).collect::<Vec<_>>(),
         "topAlbums": top_albums.iter().take(10).map(|((aa, al), (a, art))| json!({
             "album": al, "albumArtist": aa, "artworkUrl": art, "plays": a.plays, "listenedSecs": a.secs,
         })).collect::<Vec<_>>(),
+        "topGenres": top_genres.iter().take(10).map(|(name, a, uniq)| json!({
+            "genre": name,
+            "plays": a.plays,
+            "listenedSecs": a.secs,
+            "uniqueTracks": uniq.len(),
+            "share": (a.plays as f64 / genre_denom).min(1.0),
+        })).collect::<Vec<_>>(),
+        "topDecades": top_decades.iter().take(8).map(|(decade, a)| json!({
+            "decade": decade,
+            "label": format!("{decade}s"),
+            "plays": a.plays,
+            "listenedSecs": a.secs,
+            "share": (a.plays as f64 / decade_denom).min(1.0),
+        })).collect::<Vec<_>>(),
+        "topMoods": top_moods.iter().take(8).map(|(mood, a)| json!({
+            "mood": mood,
+            "plays": a.plays,
+            "listenedSecs": a.secs,
+            "share": (a.plays as f64 / mood_denom).min(1.0),
+        })).collect::<Vec<_>>(),
+        "wrapped": {
+            "personality": {
+                "title": persona_title,
+                "description": persona_desc,
+                "badge": persona_badge,
+            },
+            "minutesListened": minutes_listened,
+            "totalHours": total_hours,
+            "longestStreakDays": longest_streak,
+            "currentStreakDays": current_streak,
+            "activeDays": active_days,
+            "avgDailySecs": avg_daily_secs,
+            "completionRate": completion_rate,
+            "discoveryScore": discovery_score,
+            "funFact": fun_fact,
+            "peakHour": peak_hour.map(|(h, a)| json!({"hour": h, "plays": a.plays, "listenedSecs": a.secs})),
+            "peakWeekday": peak_weekday.map(|(d, a)| json!({"weekday": d, "plays": a.plays, "listenedSecs": a.secs})),
+            "peakDay": peak_day.map(|(d, a)| json!({"date": d, "plays": a.plays, "listenedSecs": a.secs})),
+            "peakMonth": peak_month.map(|(m, a)| json!({"month": m, "plays": a.plays, "listenedSecs": a.secs})),
+            "topGenre": top_genres.first().map(|(name, a, uniq)| json!({
+                "genre": name, "plays": a.plays, "listenedSecs": a.secs, "uniqueTracks": uniq.len(),
+                "share": (a.plays as f64 / genre_denom).min(1.0),
+            })),
+            "topDecade": top_decades.first().map(|(decade, a)| json!({
+                "decade": decade, "label": format!("{decade}s"), "plays": a.plays,
+                "share": (a.plays as f64 / decade_denom).min(1.0),
+            })),
+            "topMood": top_moods.first().map(|(mood, a)| json!({
+                "mood": mood, "plays": a.plays, "share": (a.plays as f64 / mood_denom).min(1.0),
+            })),
+            "topArtist": top_artists.first().map(|(n, (a, art))| json!({
+                "artist": n, "artworkUrl": art, "plays": a.plays, "listenedSecs": a.secs,
+                "share": if total > 0 { a.plays as f64 / total as f64 } else { 0.0 },
+            })),
+            "topTrack": top_tracks.first().map(|(id, (a, r))| json!({
+                "trackId": id, "title": r.title, "artist": r.artist, "album": r.album,
+                "artworkUrl": r.art, "plays": a.plays, "listenedSecs": a.secs,
+            })),
+        },
         "byHour": by_hour.iter().enumerate().map(|(h, a)| json!({
             "hour": h, "plays": a.plays, "listenedSecs": a.secs,
         })).collect::<Vec<_>>(),

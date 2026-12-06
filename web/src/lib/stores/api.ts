@@ -105,6 +105,60 @@ export interface PlaylistSummary {
 	updatedAt: number;
 }
 
+export interface AutomaticPlaylistStatus {
+	configured: boolean;
+	message?: string;
+}
+
+export interface AutomaticPlaylistRequest {
+	mode: 'mostPlayed' | 'criteria';
+	genre?: string;
+	mood?: string;
+	yearFrom?: number;
+	yearTo?: number;
+	limit?: number;
+}
+
+export interface AutomaticPlaylistResult {
+	automatic: true;
+	name: string;
+	tracks: Track[];
+	message?: string;
+}
+
+export interface RecommendationStatus {
+	configured: boolean;
+	reachable: boolean;
+	analyzing: boolean;
+	refreshing: boolean;
+	lastRefreshedAt: number | null;
+	analyzedTracks: number;
+	lastError: string | null;
+}
+
+export interface RecommendedPlaylistSummary {
+	id: string;
+	kind: string;
+	title: string;
+	subtitle: string;
+	reason: string;
+	source: 'audiomuse' | 'hybrid' | 'local' | string;
+	generatedAt: number;
+	trackCount: number;
+	durationSecs: number;
+	previewArtworks: string[];
+}
+
+export interface RecommendedPlaylistDetail extends RecommendedPlaylistSummary {
+	tracks: Track[];
+}
+
+export interface RecommendationsResponse {
+	status: RecommendationStatus;
+	recommendedTracks: Track[];
+	playlists: RecommendedPlaylistSummary[];
+}
+
 export interface PlaylistEntry {
 	entryId: number;
 	position: number;
@@ -219,6 +273,9 @@ export interface StatsTotals {
 	uniqueTracks: number;
 	uniqueArtists: number;
 	uniqueAlbums: number;
+	uniqueGenres?: number;
+	activeDays?: number;
+	avgDailySecs?: number;
 }
 
 export interface StatsTopTrack {
@@ -233,6 +290,7 @@ export interface StatsTopTrack {
 
 export interface StatsTopArtist {
 	artist: string;
+	artworkUrl?: string | null;
 	plays: number;
 	listenedSecs: number;
 }
@@ -243,6 +301,55 @@ export interface StatsTopAlbum {
 	artworkUrl: string | null;
 	plays: number;
 	listenedSecs: number;
+}
+
+export interface StatsTopGenre {
+	genre: string;
+	plays: number;
+	listenedSecs: number;
+	uniqueTracks: number;
+	share: number;
+}
+
+export interface StatsTopDecade {
+	decade: number;
+	label: string;
+	plays: number;
+	listenedSecs: number;
+	share: number;
+}
+
+export interface StatsTopMood {
+	mood: string;
+	plays: number;
+	listenedSecs: number;
+	share: number;
+}
+
+export interface WrappedSummary {
+	personality: {
+		title: string;
+		description: string;
+		badge: string;
+	};
+	minutesListened: number;
+	totalHours: number;
+	longestStreakDays: number;
+	currentStreakDays: number;
+	activeDays: number;
+	avgDailySecs: number;
+	completionRate: number;
+	discoveryScore: number;
+	funFact: string;
+	peakHour?: { hour: number; plays: number; listenedSecs: number } | null;
+	peakWeekday?: { weekday: number; plays: number; listenedSecs: number } | null;
+	peakDay?: { date: string; plays: number; listenedSecs: number } | null;
+	peakMonth?: { month: string; plays: number; listenedSecs: number } | null;
+	topGenre?: StatsTopGenre | null;
+	topDecade?: { decade: number; label: string; plays: number; share: number } | null;
+	topMood?: { mood: string; plays: number; share: number } | null;
+	topArtist?: (StatsTopArtist & { share: number }) | null;
+	topTrack?: StatsTopTrack | null;
 }
 
 export interface StatsBucket {
@@ -279,6 +386,10 @@ export interface Stats {
 	topTracks: StatsTopTrack[];
 	topArtists: StatsTopArtist[];
 	topAlbums: StatsTopAlbum[];
+	topGenres?: StatsTopGenre[];
+	topDecades?: StatsTopDecade[];
+	topMoods?: StatsTopMood[];
+	wrapped?: WrappedSummary;
 	byHour: StatsBucket[];
 	byWeekday: StatsBucket[];
 	byDate: StatsBucket[];
@@ -537,6 +648,56 @@ export interface CastCommandResult {
 	[key: string]: unknown;
 }
 
+export interface SavedRoom {
+	id: string;
+	name: string;
+	backgroundArtworkId: number | null;
+	createdAt: number;
+	updatedAt: number;
+}
+
+export interface SavedRoomArtwork {
+	id: number;
+	mime: string;
+	createdAt: number;
+	sampleTitle: string | null;
+	sampleArtist: string | null;
+}
+
+/** Live room returned by create/start; savedRoomId is null for unsaved sessions. */
+export interface ListeningRoomView {
+	roomId: string;
+	inviteCode: string;
+	inviteExpiresAt: number;
+	expiresAt: number;
+	savedRoomId: string | null;
+	backgroundArtworkId: number | null;
+	state: { serverTime: number };
+}
+
+/** Guest DJ command accepted by the host room command queue. */
+export type GuestControlAction =
+	| 'play'
+	| 'pause'
+	| 'next'
+	| 'previous'
+	| 'seek'
+	| 'playTrack'
+	| 'queueTrack'
+	| 'move';
+
+export interface GuestControl {
+	action: GuestControlAction;
+	positionSecs?: number;
+	trackId?: number;
+	toIndex?: number;
+}
+
+export interface GuestControlReceipt {
+	commandId: string;
+	queuedAt: number;
+}
+
 export interface Provider {
 	id: string;
 	name: string;
@@ -591,6 +752,35 @@ export interface WebSearchResponse {
 	sourcesUsed: string[];
 	warnings: string[];
 	results: WebSearchResult[];
+}
+
+/** Guest room wallpaper descriptor from the room state. */
+export interface GuestWallpaper {
+	kind: 'upload' | 'external' | 'none';
+	url?: string;
+}
+
+/** Discover search response for a trusted guest (older servers omit metadata). */
+export interface GuestDiscoverResponse {
+	query?: string;
+	sourcesUsed?: string[];
+	warnings?: string[];
+	results: WebSearchResult[];
+}
+
+export interface GuestDownloadJob {
+	id: string;
+	status: DownloadStatus;
+	title: string;
+	error: string | null;
+	trackId: number | null;
+}
+
+/** Guest lyrics for a track in the published room queue. */
+export interface GuestLyrics {
+	synced: string | null;
+	plain: string | null;
+	source: string | null;
 }
 
 export type DownloadStatus =
@@ -816,6 +1006,27 @@ export interface ArtworkMutationResult {
 	fileTagsWritten?: boolean;
 }
 
+export interface MediaBridgeClient {
+	id: string;
+	name: string;
+	url: string;
+	source: 'settings' | 'environment';
+}
+
+export interface MediaBridgeStatus {
+	error?: string;
+	configured: boolean;
+	available: boolean;
+	name: string | null;
+	playback: {
+		trackId: number | null;
+		playbackId: string;
+		state: 'playing' | 'paused' | 'loading' | 'finished' | 'idle' | 'error' | 'unrelated';
+		position: number;
+		duration: number;
+	} | null;
+}
+
 export class ApiError extends Error {
 	status: number;
 	constructor(message: string, status: number) {
@@ -825,12 +1036,25 @@ export class ApiError extends Error {
 	}
 }
 
+export const SESSION_UNAUTHORIZED_EVENT = 'hitori:session-unauthorized';
+
 type Body = unknown;
 
 async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
 	let response: Response;
+	let sessionRequest = false;
 	try {
-		response = await fetch(path, { cache: 'no-store', ...init });
+		const url = typeof window === 'undefined' ? null : new URL(path, window.location.href);
+		const sameOrigin = url !== null && url.origin === window.location.origin;
+		const method = (init.method ?? 'GET').toUpperCase();
+		const headers = new Headers(init.headers);
+		if (sameOrigin && !['GET', 'HEAD', 'OPTIONS', 'TRACE'].includes(method)) {
+			headers.set('X-Hitori-CSRF', '1');
+		}
+		sessionRequest = sameOrigin && url.pathname.startsWith('/api/') &&
+			!/^\/api\/(?:auth(?:\/|$)|listening\/(?:guest|join)(?:\/|$))/.test(url.pathname) &&
+			init.credentials !== 'omit' && !headers.has('Authorization');
+		response = await fetch(path, { cache: 'no-store', ...init, headers });
 	} catch (cause) {
 		throw new ApiError(
 			cause instanceof Error ? `Cannot reach the Hitori server: ${cause.message}` : 'Cannot reach the Hitori server',
@@ -847,6 +1071,9 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
 		}
 	}
 	if (!response.ok) {
+		if (response.status === 401 && sessionRequest && !response.redirected) {
+			window.dispatchEvent(new Event(SESSION_UNAUTHORIZED_EVENT));
+		}
 		const message =
 			payload && typeof payload === 'object' && 'error' in payload
 				? String((payload as { error: unknown }).error)
@@ -862,6 +1089,10 @@ function jsonBody(method: string, body: Body, headers: Record<string, string> = 
 		headers: { 'Content-Type': 'application/json', ...headers },
 		body: JSON.stringify(body ?? {})
 	};
+}
+
+function mediaBridgePath(action: string, clientId?: string) {
+	return '/api/mediabridge/' + action + (clientId === undefined ? '' : '?clientId=' + encodeURIComponent(clientId));
 }
 
 function cookieTokenHeaders(pairingToken: string): Record<string, string> {
@@ -890,6 +1121,12 @@ export interface TrackQuery {
 	sort?: string;
 	limit?: number;
 	offset?: number;
+}
+
+// Saved-room writes return either the room object or { room } while the API
+// settles; accept both so the host controls do not break between builds.
+function savedRoomFrom(payload: SavedRoom | { room: SavedRoom }): SavedRoom {
+	return 'room' in payload ? payload.room : payload;
 }
 
 export const api = {
@@ -1055,6 +1292,21 @@ export const api = {
 	trackPlaylists: (trackId: number) =>
 		request<{ trackId: number; playlists: TrackPlaylistMembership[] }>(`/api/tracks/${trackId}/playlists`),
 	playlist: (id: number) => request<PlaylistDetail>(`/api/playlists/${id}`),
+	automaticPlaylistStatus: () => request<AutomaticPlaylistStatus>('/api/automatic-playlists/status'),
+	generateAutomaticPlaylist: (body: AutomaticPlaylistRequest) =>
+		request<AutomaticPlaylistResult>('/api/automatic-playlists/generate', jsonBody('POST', body)),
+	recommendations: () => request<RecommendationsResponse>('/api/recommendations'),
+	recommendationPlaylist: (id: string) =>
+		request<RecommendedPlaylistDetail>(`/api/recommendations/playlists/${encodeURIComponent(id)}`),
+	saveRecommendationPlaylist: (id: string) =>
+		request<PlaylistDetail>(`/api/recommendations/playlists/${encodeURIComponent(id)}/save`, {
+			method: 'POST'
+		}),
+	refreshRecommendations: () =>
+		request<{ ok: boolean; refreshing: boolean; configured: boolean; reachable: boolean; analyzing: boolean }>(
+			'/api/recommendations/refresh',
+			{ method: 'POST' }
+		),
 	createPlaylist: (body: { name: string; description?: string; coverUrl?: string; trackIds?: number[] }) =>
 		request<PlaylistDetail>('/api/playlists', jsonBody('POST', body)),
 	updatePlaylist: (
@@ -1135,6 +1387,18 @@ export const api = {
 			jsonBody('POST', body)
 		),
 
+	mediaBridgeStatus: (clientId?: string) => request<MediaBridgeStatus>(mediaBridgePath('status', clientId)),
+	mediaBridgePlay: (body: { trackId: number; position?: number; autoplay?: boolean }, clientId?: string) =>
+		request<{ playbackId: string }>(mediaBridgePath('play', clientId), jsonBody('POST', body)),
+	mediaBridgeCommand: (command: 'pause' | 'resume' | 'seek' | 'volume' | 'stop', value?: number, playbackId?: string, clientId?: string) =>
+		request<unknown>(mediaBridgePath('command', clientId), jsonBody('POST', { command, value, playbackId })),
+	mediaBridgeClients: () => request<{ clients: MediaBridgeClient[] }>('/api/mediabridge/clients'),
+	createMediaBridgeClient: (body: { name: string; url: string }) =>
+		request<MediaBridgeClient>('/api/mediabridge/clients', jsonBody('POST', body)),
+	updateMediaBridgeClient: (id: string, body: { name: string; url: string }) =>
+		request<unknown>('/api/mediabridge/clients/' + encodeURIComponent(id), jsonBody('PUT', body)),
+	deleteMediaBridgeClient: (id: string) =>
+		request<unknown>('/api/mediabridge/clients/' + encodeURIComponent(id), { method: 'DELETE' }),
 	discoverCast: () => request<CastDiscover>('/api/cast/discover'),
 	pairCast: (receiver: string) =>
 		request<{ ready: boolean; id: string; name: string; paired: PairedReceiver[] }>(
@@ -1158,6 +1422,34 @@ export const api = {
 		command: 'play' | 'pause' | 'seek' | 'volume' | 'stop' | 'disconnect';
 		value?: number;
 	}) => request<CastCommandResult>('/api/cast/command', jsonBody('POST', body)),
+
+	savedListeningRooms: () => request<{ rooms: SavedRoom[] }>('/api/listening/saved-rooms'),
+	createSavedListeningRoom: async (body: { name: string; backgroundArtworkId?: number | null }) =>
+		savedRoomFrom(
+			await request<SavedRoom | { room: SavedRoom }>(
+				'/api/listening/saved-rooms',
+				jsonBody('POST', body)
+			)
+		),
+	updateSavedListeningRoom: async (
+		id: string,
+		body: { name?: string; backgroundArtworkId?: number | null }
+	) =>
+		savedRoomFrom(
+			await request<SavedRoom | { room: SavedRoom }>(
+				`/api/listening/saved-rooms/${encodeURIComponent(id)}`,
+				jsonBody('PATCH', body)
+			)
+		),
+	deleteSavedListeningRoom: (id: string) =>
+		request<void>(`/api/listening/saved-rooms/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+	startSavedListeningRoom: (id: string) =>
+		request<ListeningRoomView>(
+			`/api/listening/saved-rooms/${encodeURIComponent(id)}/start`,
+			{ method: 'POST' }
+		),
+	savedListeningArtwork: () =>
+		request<{ artworks: SavedRoomArtwork[] }>('/api/listening/saved-rooms/artwork'),
 
 	providers: () => request<ProvidersResponse>('/api/providers'),
 	setProvider: (id: string, enabled: boolean) =>

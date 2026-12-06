@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { onMount } from 'svelte';
+	import AccountGate from '$lib/components/AccountGate.svelte';
 	import { page } from '$app/stores';
 	import '../app.css';
 	import Sidebar from '$lib/components/Sidebar.svelte';
@@ -21,8 +21,9 @@
 	import { player } from '$lib/stores/player.svelte';
 	import { ui } from '$lib/stores/ui.svelte';
 
-	let { children } = $props();
+	let { children: routeContent } = $props();
 
+	const isGuestRoute = $derived(/^\/listen\/?$/.test($page.url.pathname));
 	const isSettings = $derived($page.url.pathname.startsWith('/settings'));
 
 	$effect(() => {
@@ -33,7 +34,7 @@
 		ui.closeDrawer();
 	});
 
-	onMount(() => {
+	function bootPrivate(_shell: HTMLElement) {
 		void appearanceStore.boot();
 		void settingsStore.load();
 		void libraryStore.refresh();
@@ -47,101 +48,131 @@
 		}, 2500);
 		const playlistsPoll = setInterval(() => void libraryStore.refreshPlaylists(), 60000);
 
-		return () => {
+		function destroy() {
 			cleanupKeyboard();
 			clearInterval(heartbeat);
 			clearInterval(scanPoll);
 			clearInterval(playlistsPoll);
 			player.stopCastPolling();
 			downloadsStore.stopPolling();
-		};
-	});
+		}
+		return { destroy };
+	}
 </script>
 
-<div class="wallpaper-layer"></div>
-<div class="wallpaper-dim"></div>
+{#if isGuestRoute}
+	{@render routeContent()}
+{:else}
+	<AccountGate>
+		{#snippet children(signOut, signingOut, signOutError)}
+			<div class="wallpaper-layer"></div>
+			<div class="wallpaper-dim"></div>
 
-<div
-	class="shell"
-	class:sidebarcollapsed={appearanceStore.value.sidebarCollapsed}
-	class:sidebarright={appearanceStore.value.sidebarSide === 'right'}
-	class:mobiledraweropen={ui.drawerOpen}
->
-	<Sidebar />
-	<main class="main" class:settingspage={isSettings}>
-		<NowPlayingBar />
-		<div class="content">
-			{#key $page.url.pathname}
-				<div class="page screen-enter">
-					{@render children()}
-				</div>
-			{/key}
-		</div>
-	</main>
-</div>
+			<div
+				class="shell"
+				use:bootPrivate
+				class:sidebarcollapsed={appearanceStore.value.sidebarCollapsed}
+				class:sidebarright={appearanceStore.value.sidebarSide === 'right'}
+				class:mobiledraweropen={ui.drawerOpen}
+			>
+				<Sidebar />
+				<main class="main" class:settingspage={isSettings}>
+					<NowPlayingBar />
+					<div class="account-actions">
+						{#if signOutError}<span role="alert">{signOutError}</span>{/if}
+						<button type="button" class="textbtn" disabled={signingOut} onclick={signOut}>
+							{signingOut ? 'Signing out…' : 'Sign out'}
+						</button>
+					</div>
+					<div class="content">
+						{#key $page.url.pathname}
+							<div class="page screen-enter">
+								{@render routeContent()}
+							</div>
+						{/key}
+					</div>
+				</main>
+			</div>
 
-{#if ui.drawerOpen}
-	<button
-		class="navigationbackdrop"
-		type="button"
-		aria-label="Close navigation"
-		onclick={() => ui.closeDrawer()}
-	></button>
+			{#if ui.drawerOpen}
+				<button
+					class="navigationbackdrop"
+					type="button"
+					aria-label="Close navigation"
+					onclick={() => ui.closeDrawer()}
+				></button>
+			{/if}
+
+			<Toasts />
+
+			{#if ui.recognizeTrack}
+				<RecognizeModal track={ui.recognizeTrack} onclose={() => ui.closeRecognize()} />
+			{/if}
+			{#if ui.editTrack}
+				<EditTrackModal track={ui.editTrack} onclose={() => ui.closeEdit()} />
+			{/if}
+			{#if ui.organizeTracks && ui.organizeTracks.length}
+				<OrganizeModal trackIds={ui.organizeTracks} onclose={() => ui.closeOrganize()} />
+			{/if}
+
+			<!-- Shared track overlays live at the root so `position: fixed` is measured
+			     against the viewport, not the `.page.screen-enter` transform. -->
+			{#if ui.trackMenu}
+				{@const menu = ui.trackMenu}
+				<TrackContextMenu
+					x={menu.x}
+					y={menu.y}
+					track={menu.track}
+					onclose={() => ui.closeTrackMenu()}
+					oninfo={(track) => ui.openTrackInfo(track)}
+					onaddplaylist={(track) => ui.openAddToPlaylist([track.id])}
+					onchanged={() => {
+						menu.onchanged?.();
+						ui.notifyDataChanged();
+					}}
+				/>
+			{/if}
+
+			{#if ui.albumMenu}
+				{@const menu = ui.albumMenu}
+				<AlbumContextMenu
+					x={menu.x}
+					y={menu.y}
+					album={menu.album}
+					onclose={() => ui.closeAlbumMenu()}
+				/>
+			{/if}
+
+			<TrackInfoModal track={ui.trackInfo} onclose={() => ui.closeTrackInfo()} />
+
+			{#if ui.tagTarget}
+				<TrackTagsModal target={ui.tagTarget} onclose={() => ui.closeTrackTags()} />
+			{/if}
+
+			{#if ui.deleteTracks}
+				<DeleteTracksModal tracks={ui.deleteTracks} onclose={() => ui.closeDeleteTracks()} />
+			{/if}
+
+			<AddToPlaylistModal
+				open={ui.addToPlaylistIds !== null}
+				trackIds={ui.addToPlaylistIds ?? []}
+				onclose={() => ui.closeAddToPlaylist()}
+				ondone={() => ui.addToPlaylistDone?.()}
+			/>
+		{/snippet}
+	</AccountGate>
 {/if}
 
-<Toasts />
+<style>
+	.account-actions {
+		display: flex;
+		align-items: center;
+		justify-content: flex-end;
+		flex-wrap: wrap;
+		gap: 8px;
+		padding-inline: 16px;
+	}
 
-{#if ui.recognizeTrack}
-	<RecognizeModal track={ui.recognizeTrack} onclose={() => ui.closeRecognize()} />
-{/if}
-{#if ui.editTrack}
-	<EditTrackModal track={ui.editTrack} onclose={() => ui.closeEdit()} />
-{/if}
-{#if ui.organizeTracks && ui.organizeTracks.length}
-	<OrganizeModal trackIds={ui.organizeTracks} onclose={() => ui.closeOrganize()} />
-{/if}
-
-<!-- Shared track overlays live at the root so `position: fixed` is measured
-     against the viewport, not the `.page.screen-enter` transform. -->
-{#if ui.trackMenu}
-	{@const menu = ui.trackMenu}
-	<TrackContextMenu
-		x={menu.x}
-		y={menu.y}
-		track={menu.track}
-		onclose={() => ui.closeTrackMenu()}
-		oninfo={(track) => ui.openTrackInfo(track)}
-		onaddplaylist={(track) => ui.openAddToPlaylist([track.id])}
-		onchanged={() => {
-			menu.onchanged?.();
-			ui.notifyDataChanged();
-		}}
-	/>
-{/if}
-
-{#if ui.albumMenu}
-	{@const menu = ui.albumMenu}
-	<AlbumContextMenu
-		x={menu.x}
-		y={menu.y}
-		album={menu.album}
-		onclose={() => ui.closeAlbumMenu()}
-	/>
-{/if}
-
-<TrackInfoModal track={ui.trackInfo} onclose={() => ui.closeTrackInfo()} />
-
-{#if ui.tagTarget}
-	<TrackTagsModal target={ui.tagTarget} onclose={() => ui.closeTrackTags()} />
-{/if}
-
-{#if ui.deleteTracks}
-	<DeleteTracksModal tracks={ui.deleteTracks} onclose={() => ui.closeDeleteTracks()} />
-{/if}
-
-<AddToPlaylistModal
-	open={ui.addToPlaylistIds !== null}
-	trackIds={ui.addToPlaylistIds ?? []}
-	onclose={() => ui.closeAddToPlaylist()}
-	ondone={() => ui.addToPlaylistDone?.()}
-/>
+	.account-actions span { color: var(--danger); }
+	.account-actions button { min-height: 44px; }
+</style>

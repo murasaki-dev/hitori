@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { onMount } from 'svelte';
+	import { onMount, tick } from 'svelte';
 	import {
 		Cast,
 		Loader2,
@@ -10,12 +10,26 @@
 		Smartphone,
 		Wifi
 	} from 'lucide-svelte';
-	import { api, type CastDiscover, type Device } from '$lib/stores/api';
+	import { api, type CastDiscover, type Device, type MediaBridgeClient } from '$lib/stores/api';
 	import { appearanceStore } from '$lib/stores/appearance.svelte';
 	import { toast } from '$lib/stores/toast.svelte';
 	import { timeAgo } from '$lib/format';
 
 	let cast = $state<CastDiscover | null>(null);
+	let bridgeClients = $state<MediaBridgeClient[]>([]);
+	let bridgeStatuses = $state<Record<string, { label: string; detail?: string } | undefined>>({});
+	let bridgeLoading = $state(false);
+	let bridgeListError = $state('');
+	let bridgeFormError = $state('');
+	let bridgeFieldError = $state<'name' | 'url' | null>(null);
+	let bridgeNotice = $state('');
+	let bridgeNameInput = $state<HTMLInputElement | null>(null);
+	let bridgeFormTrigger: HTMLButtonElement;
+	let bridgeRemoveButton = $state<HTMLButtonElement | null>(null);
+	let bridgeAddButton = $state<HTMLButtonElement | null>(null);
+	let bridgeBusy = $state(false);
+	let bridgeDraft = $state<{ id?: string; name: string; url: string } | null>(null);
+	let bridgeDelete = $state<MediaBridgeClient | null>(null);
 	let discovering = $state(false);
 	let devices = $state<Device[]>([]);
 	let devicesLoading = $state(false);
@@ -34,7 +48,125 @@
 	onMount(() => {
 		void loadDevices();
 		void discover();
+		void loadBridge();
 	});
+
+	async function checkBridge(client: MediaBridgeClient) {
+		const { id } = client;
+		bridgeStatuses[id] = undefined;
+		try {
+			const status = await api.mediaBridgeStatus(id);
+			if (!bridgeClients.includes(client)) return;
+			bridgeStatuses[id] = {
+				label: !status.configured ? 'Not configured' : status.available ? 'Reachable' : 'Unreachable',
+				detail: status.configured && !status.available ? status.error : undefined
+			};
+		} catch (error) {
+			if (!bridgeClients.includes(client)) return;
+			bridgeStatuses[id] = { label: 'Could not check', detail: error instanceof Error ? error.message : undefined };
+		}
+	}
+
+	async function loadBridge() {
+		bridgeLoading = true;
+		bridgeListError = '';
+		try {
+			bridgeClients = (await api.mediaBridgeClients()).clients;
+			bridgeStatuses = {};
+			for (const client of bridgeClients) void checkBridge(client);
+		} catch (error) {
+			bridgeListError = error instanceof Error ? error.message : 'Could not load MediaBridge endpoints.';
+		} finally {
+			bridgeLoading = false;
+		}
+	}
+
+	async function editBridge(event: MouseEvent, client?: MediaBridgeClient) {
+		bridgeFormTrigger = event.currentTarget as HTMLButtonElement;
+		bridgeFormError = '';
+		bridgeFieldError = null;
+		bridgeNotice = '';
+		bridgeDraft = client ? { id: client.id, name: client.name, url: client.url } : { name: '', url: '' };
+		await tick();
+		bridgeNameInput?.focus();
+	}
+
+	async function restoreBridgeFormFocus() {
+		await tick();
+		const trigger = bridgeFormTrigger?.isConnected ? bridgeFormTrigger : bridgeAddButton;
+		trigger?.focus();
+	}
+
+	async function cancelBridgeEdit() {
+		bridgeDraft = null;
+		await restoreBridgeFormFocus();
+	}
+
+	async function saveBridge(event: SubmitEvent) {
+		event.preventDefault();
+		if (!bridgeDraft || bridgeBusy) return;
+		const { id, name, url } = bridgeDraft;
+		const body = { name: name.trim(), url: url.trim() };
+		const parsed = URL.canParse(body.url) ? new URL(body.url) : null;
+		bridgeFieldError = null;
+		if (!body.name) {
+			bridgeFieldError = 'name';
+			bridgeFormError = 'Enter an endpoint name.';
+			bridgeNameInput?.focus();
+			return;
+		}
+		if (!parsed || !['http:', 'https:'].includes(parsed.protocol) || !/^https?:\/\//i.test(body.url) ||
+			parsed.username || parsed.password || parsed.pathname !== '/' || parsed.search || parsed.hash) {
+			bridgeFieldError = 'url';
+			bridgeFormError = 'Enter an HTTP or HTTPS origin with a host and optional port. Leave out the path, query, fragment, and credentials.';
+			return;
+		}
+		bridgeBusy = true;
+		bridgeFormError = '';
+		try {
+			if (id) await api.updateMediaBridgeClient(id, body);
+			else await api.createMediaBridgeClient(body);
+			bridgeNotice = `Saved ${body.name}.`;
+			bridgeDraft = null;
+			await loadBridge();
+		} catch (error) {
+			bridgeFormError = error instanceof Error ? error.message : 'Could not save this endpoint.';
+		} finally {
+			bridgeBusy = false;
+			if (!bridgeDraft) await restoreBridgeFormFocus();
+		}
+	}
+
+	async function confirmBridgeRemoval(event: MouseEvent, client: MediaBridgeClient) {
+		bridgeFormTrigger = event.currentTarget as HTMLButtonElement;
+		bridgeFormError = '';
+		bridgeNotice = '';
+		bridgeDelete = client;
+		await tick();
+		bridgeRemoveButton?.focus();
+	}
+
+	async function cancelBridgeRemoval() {
+		bridgeDelete = null;
+		await restoreBridgeFormFocus();
+	}
+
+	async function deleteBridge() {
+		if (!bridgeDelete || bridgeBusy) return;
+		bridgeBusy = true;
+		bridgeFormError = '';
+		try {
+			await api.deleteMediaBridgeClient(bridgeDelete.id);
+			bridgeNotice = `Removed ${bridgeDelete.name}.`;
+			bridgeDelete = null;
+			await loadBridge();
+		} catch (error) {
+			bridgeFormError = error instanceof Error ? error.message : 'Could not remove this endpoint.';
+		} finally {
+			bridgeBusy = false;
+			if (!bridgeDelete) await restoreBridgeFormFocus();
+		}
+	}
 
 	async function discover() {
 		discovering = true;
@@ -125,6 +257,74 @@
 </script>
 
 <div class="settingsgrid">
+	<section class="settingscard full">
+		<div class="settingscardtitle bridge-title">
+			<span class="tinticon"><Monitor size={17} /></span>
+			<div>
+				<h2>MediaBridge</h2>
+				<p>Manage the endpoints that appear in Playback devices.</p>
+			</div>
+			<div class="bridge-add">
+				<button class="tonal" type="button" bind:this={bridgeAddButton} onclick={(event) => editBridge(event)} disabled={bridgeBusy || bridgeLoading || !!bridgeDraft || !!bridgeDelete}>Add endpoint</button>
+			</div>
+		</div>
+		{#if bridgeDraft}
+			<form class="bridge-form" onsubmit={saveBridge}>
+				<h3>{bridgeDraft.id ? 'Edit endpoint' : 'Add endpoint'}</h3>
+				<label>
+					<span>Name</span>
+					<input bind:this={bridgeNameInput} aria-invalid={bridgeFieldError === 'name'} aria-describedby={bridgeFieldError === 'name' ? 'bridge-form-error' : undefined} bind:value={bridgeDraft.name} required disabled={bridgeBusy} placeholder="Living room" />
+				</label>
+				<label>
+					<span>Endpoint URL</span>
+					<input type="url" bind:value={bridgeDraft.url} required disabled={bridgeBusy} spellcheck="false" aria-invalid={bridgeFieldError === 'url'} aria-describedby={bridgeFieldError === 'url' ? 'bridge-url-hint bridge-form-error' : 'bridge-url-hint'} />
+					<small id="bridge-url-hint" class="muted">Use a full HTTP or HTTPS URL the Hitori server can reach, such as <code>http://192.168.1.50:8765</code>. If Hitori runs in a container, <code>localhost</code> points to that container.</small>
+				</label>
+				<div class="bridge-actions">
+					<button class="tonal" type="submit" disabled={bridgeBusy}>{bridgeBusy ? 'Saving…' : 'Save endpoint'}</button>
+					<button class="textbtn" type="button" onclick={cancelBridgeEdit} disabled={bridgeBusy}>Cancel</button>
+				</div>
+				{#if bridgeFormError}<p class="formerror" id="bridge-form-error" role="alert">{bridgeFormError}</p>{/if}
+			</form>
+		{/if}
+		{#if bridgeNotice}<p role="status">{bridgeNotice}</p>{/if}
+		{#if bridgeLoading}
+			<p role="status">Loading MediaBridge endpoints…</p>
+		{:else if bridgeListError}
+			<p class="formerror" role="alert">{bridgeListError}</p>
+			<button class="textbtn" type="button" onclick={loadBridge}>Retry loading endpoints</button>
+		{:else if !bridgeClients.length}
+			<p class="muted">Not configured</p>
+		{/if}
+		{#each bridgeClients as client (client.id)}
+			{@const status = bridgeStatuses[client.id]}
+			<div class="devicecard bridge-row">
+				<div class="devicetext">
+					<strong>{client.name}</strong>
+					<small>{client.url || 'No endpoint URL'}</small>
+					{#if client.source === 'environment'}<small>Configured by the server environment · Read-only</small>{/if}
+					<small role="status">{status?.label ?? 'Checking reachability…'}{#if status?.detail} · {status.detail}{/if}</small>
+				</div>
+				<div class="bridge-actions">
+					<button class="textbtn" type="button" aria-label={`Check ${client.name} reachability again`} onclick={() => checkBridge(client)} disabled={!status || bridgeBusy || !!bridgeDraft || !!bridgeDelete}>Retry</button>
+					{#if client.source === 'settings'}
+						<button class="outlined" type="button" aria-label={`Edit ${client.name}`} onclick={(event) => editBridge(event, client)} disabled={bridgeBusy || !!bridgeDraft || !!bridgeDelete}>Edit</button>
+						<button class="textbtn" type="button" aria-label={`Remove ${client.name}`} onclick={(event) => confirmBridgeRemoval(event, client)} disabled={bridgeBusy || !!bridgeDraft || !!bridgeDelete}>Remove</button>
+					{/if}
+				</div>
+				{#if bridgeDelete?.id === client.id}
+					<div class="bridge-confirm">
+						<p>Remove {client.name} from Playback devices?</p>
+						<div class="bridge-actions">
+							<button class="outlined" type="button" onclick={deleteBridge} disabled={bridgeBusy}>{bridgeBusy ? 'Removing…' : 'Remove endpoint'}</button>
+							<button class="textbtn" type="button" bind:this={bridgeRemoveButton} onclick={cancelBridgeRemoval} disabled={bridgeBusy}>Cancel</button>
+						</div>
+						{#if bridgeFormError}<p class="formerror" role="alert">{bridgeFormError}</p>{/if}
+					</div>
+				{/if}
+			</div>
+		{/each}
+	</section>
 	<section class="settingscard">
 		<div class="settingscardtitle">
 			<span class="tinticon"><Wifi size={17} /></span>
@@ -295,3 +495,18 @@
 		{/if}
 	</section>
 </div>
+
+<style>
+	.bridge-title { flex-wrap: wrap; }
+	.bridge-add { margin-inline-start: auto; }
+	.bridge-row { flex-wrap: wrap; }
+	.bridge-row .devicetext { flex: 1 1 13rem; min-width: 0; }
+	.bridge-row .devicetext strong,
+	.bridge-row .devicetext small { white-space: normal; overflow-wrap: anywhere; }
+	.bridge-form, .bridge-form label { display: grid; gap: 0.5rem; }
+	.bridge-form { margin-block: 0.75rem; }
+	.bridge-form h3 { margin: 0; }
+	.bridge-form input { width: 100%; min-width: 0; }
+	.bridge-actions { display: flex; flex-wrap: wrap; gap: 0.4rem; }
+	.bridge-confirm { flex: 1 0 100%; overflow-wrap: anywhere; }
+</style>

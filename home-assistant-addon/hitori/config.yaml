@@ -1,7 +1,7 @@
 name: Hitori
-version: "0.1.4"
+version: "0.3.2"
 slug: hitori
-description: Self-hosted music player with SMB/local library, Internet Radio, Chromecast, lyrics, and Discover downloads
+description: Self-hosted music player with SMB/local library, embedded AudioMuse-AI recommendations, Wrapped stats, Internet Radio, Chromecast, lyrics, and Discover downloads
 arch:
   - amd64
   - aarch64
@@ -20,10 +20,24 @@ options:
   library_path: /media/music
   public_url: ""
   cast_hosts: ""
+  mediabridge_url: ""
+  mediabridge_name: "MediaBridge"
+  audiomuse_enabled: true
+  audiomuse_url: ""
+  audiomuse_api_token: ""
+  audiomuse_catalog_token: ""
+  audiomuse_server: ""
   log_level: info
 schema:
   port: port
   library_path: str
   public_url: str?
   cast_hosts: str?
+  mediabridge_url: str?
+  mediabridge_name: str?
+  audiomuse_enabled: bool
+  audiomuse_url: str?
+  audiomuse_api_token: password?
+  audiomuse_catalog_token: password?
+  audiomuse_server: str?
   log_level: list(error|warn|info|debug)

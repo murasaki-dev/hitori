@@ -51,13 +51,413 @@ struct Env {
     lib: TempDir,
 }
 
+const TEST_SETUP_CODE: &str = "operator-test-code";
+const TEST_PASSWORD: &str = "test-account-password";
+
+fn test_router(state: AppState) -> Router {
+    let app = hitori::api::router(state);
+    let setup_app = app.clone();
+    let token = std::sync::Arc::new(tokio::sync::OnceCell::<header::HeaderValue>::new());
+    app.layer(axum::middleware::from_fn(
+        move |mut req: axum::extract::Request, next: axum::middleware::Next| {
+            let setup_app = setup_app.clone();
+            let token = token.clone();
+            async move {
+                let bearer = token.get_or_init(|| async {
+                    let req = auth_post("/api/auth/setup", json!({
+                        "setupCode": TEST_SETUP_CODE, "username": "admin", "password": TEST_PASSWORD,
+                    }), &[("X-Hitori-Auth-Mode", "bearer")]);
+                    let (status, _, bytes) = send(&setup_app, req).await;
+                    assert_eq!(status, StatusCode::CREATED, "{}", String::from_utf8_lossy(&bytes));
+                    let body: Value = serde_json::from_slice(&bytes).unwrap();
+                    format!("Bearer {}", body["token"].as_str().unwrap()).parse().unwrap()
+                }).await;
+                req.headers_mut().insert(header::AUTHORIZATION, bearer.clone());
+                next.run(req).await
+            }
+        }
+    ))
+}
+
+fn auth_post(path: &str, body: Value, headers: &[(&str, &str)]) -> Request<Body> {
+    let mut req = Request::builder().method(Method::POST).uri(path)
+        .header(header::CONTENT_TYPE, "application/json");
+    for (name, value) in headers {
+        req = req.header(*name, *value);
+    }
+    req.body(Body::from(body.to_string())).unwrap()
+}
+
+#[tokio::test]
+async fn admin_setup_cookie_bearer_and_protected_media() {
+    let e = scanned_env().await;
+    let app = hitori::api::router(e.state.clone());
+    let (status, body) = get(&app, "/api/auth/status").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, json!({ "needsSetup": true, "authenticated": false }));
+    for path in ["/api/health", "/api/tracks", "/api/tracks/1/stream", "/api/devices", "/api/missing"] {
+        assert_eq!(get(&app, path).await.0, StatusCode::UNAUTHORIZED);
+    }
+    let setup_body = |code| json!({ "setupCode": code, "username": "admin", "password": TEST_PASSWORD });
+    let wrong = auth_post("/api/auth/setup", setup_body("wrong"), &[]);
+    assert_eq!(send(&app, wrong).await.0, StatusCode::UNAUTHORIZED);
+
+    let first = auth_post("/api/auth/setup", setup_body(TEST_SETUP_CODE), &[("Origin", "https://music.example")]);
+    let second = auth_post("/api/auth/setup", setup_body(TEST_SETUP_CODE), &[("Origin", "https://music.example")]);
+    let (a, b) = tokio::join!(send(&app, first), send(&app, second));
+    let (created, rejected) = if a.0 == StatusCode::CREATED { (a, b) } else { (b, a) };
+    assert_eq!(created.0, StatusCode::CREATED);
+    assert_eq!(rejected.0, StatusCode::CONFLICT);
+    let cookie = created.1.get(header::SET_COOKIE).unwrap().to_str().unwrap();
+    assert!(cookie.contains("HttpOnly") && cookie.contains("SameSite=Lax") && cookie.contains("; Secure"));
+    let cookie = cookie.split(';').next().unwrap();
+    let body: Value = serde_json::from_slice(&created.2).unwrap();
+    assert!(body.get("token").is_none());
+    assert!(!String::from_utf8_lossy(&created.2).contains(TEST_SETUP_CODE));
+
+    let status_req = Request::builder().uri("/api/auth/status").header(header::COOKIE, cookie)
+        .body(Body::empty()).unwrap();
+    let (_, _, bytes) = send(&app, status_req).await;
+    assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(), json!({"needsSetup": false, "authenticated": true}));
+    let stream = Request::builder().uri("/api/tracks/1/stream").header(header::COOKIE, cookie)
+        .header(header::RANGE, "bytes=0-9").body(Body::empty()).unwrap();
+    assert_eq!(send(&app, stream).await.0, StatusCode::PARTIAL_CONTENT);
+
+    let headers = [(header::COOKIE.as_str(), cookie)];
+    let logout = auth_post("/api/auth/logout", json!({}), &headers);
+    assert_eq!(send(&app, logout).await.0, StatusCode::FORBIDDEN);
+    let cross_site = auth_post("/api/auth/logout", json!({}), &[
+        ("Cookie", cookie), ("X-Hitori-CSRF", "1"), ("Sec-Fetch-Site", "cross-site")
+    ]);
+    assert_eq!(send(&app, cross_site).await.0, StatusCode::FORBIDDEN);
+    let logout = auth_post("/api/auth/logout", json!({}), &[("Cookie", cookie), ("X-Hitori-CSRF", "1")]);
+    let (status, cleared, _) = send(&app, logout).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(cleared[header::SET_COOKIE].to_str().unwrap().contains("Max-Age=0"));
+    let old_cookie = Request::builder().uri("/api/tracks").header(header::COOKIE, cookie)
+        .body(Body::empty()).unwrap();
+    assert_eq!(send(&app, old_cookie).await.0, StatusCode::UNAUTHORIZED);
+
+    let restarted = hitori::api::router(e.state.clone());
+    assert_eq!(get(&restarted, "/api/auth/status").await.1,
+        json!({ "needsSetup": false, "authenticated": false }));
+    let login = auth_post("/api/auth/login", json!({
+        "username": "admin", "password": TEST_PASSWORD,
+    }), &[("X-Hitori-Auth-Mode", "bearer")]);
+    let (status, headers, bytes) = send(&restarted, login).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(headers.get(header::SET_COOKIE).is_none());
+    let login: Value = serde_json::from_slice(&bytes).unwrap();
+    assert!(login["expiresAt"].as_i64().unwrap() > db::now_secs());
+    let bearer = format!("Bearer {}", login["token"].as_str().unwrap());
+    let bearer_get = || Request::builder().uri("/api/tracks").header(header::AUTHORIZATION, &bearer)
+        .body(Body::empty()).unwrap();
+    assert_eq!(send(&restarted, bearer_get()).await.0, StatusCode::OK);
+    let logout = auth_post("/api/auth/logout", json!({}), &[("Authorization", &bearer)]);
+    assert_eq!(send(&restarted, logout).await.0, StatusCode::OK);
+    assert_eq!(send(&restarted, bearer_get()).await.0, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn admin_setup_limits_invalid_codes() {
+    let e = env();
+    let app = hitori::api::router(e.state.clone());
+    for attempt in 0..6 {
+        let req = auth_post("/api/auth/setup", json!({
+            "setupCode": "incorrect", "username": "admin", "password": TEST_PASSWORD
+        }), &[]);
+        let expected = if attempt < 5 { StatusCode::UNAUTHORIZED } else { StatusCode::TOO_MANY_REQUESTS };
+        assert_eq!(send(&app, req).await.0, expected);
+    }
+    assert_eq!(get(&app, "/api/auth/status").await.1["needsSetup"], true);
+}
+
+
+#[tokio::test]
+async fn listening_guest_access_requests_and_moderation_are_room_scoped() {
+    let e = scanned_env().await;
+    let app = hitori::api::router(e.state.clone());
+    let (_, _, bytes) = send(&app, auth_post("/api/auth/setup", json!({
+        "setupCode": TEST_SETUP_CODE, "username": "admin", "password": TEST_PASSWORD,
+    }), &[("X-Hitori-Auth-Mode", "bearer")])).await;
+    let admin = serde_json::from_slice::<Value>(&bytes).unwrap()["token"].as_str().unwrap().to_owned();
+    let admin = format!("Bearer {admin}");
+    let rooms = "/api/listening/rooms";
+    assert_eq!(call(&app, Method::POST, rooms, None).await.0, StatusCode::UNAUTHORIZED);
+
+    let request = |method, uri: &str, token: &str, body: Option<Value>| {
+        let mut req = Request::builder().method(method).uri(uri).header(header::AUTHORIZATION, token);
+        let body = if let Some(json) = body {
+            req = req.header(header::CONTENT_TYPE, "application/json");
+            Body::from(json.to_string())
+        } else {
+            Body::empty()
+        };
+        req.body(body).unwrap()
+    };
+    let (status, _, bytes) = send(&app, request(Method::POST, rooms, &admin, None)).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let created: Value = serde_json::from_slice(&bytes).unwrap();
+    let room = created["roomId"].as_str().unwrap();
+    let invite = created["inviteCode"].as_str().unwrap();
+    assert!(created["inviteExpiresAt"].as_i64() < created["expiresAt"].as_i64());
+
+    let (_, _, bytes) = send(&app, request(Method::POST, rooms, &admin, None)).await;
+    let other: Value = serde_json::from_slice(&bytes).unwrap();
+    let other_room = other["roomId"].as_str().unwrap();
+
+    let host = format!("{rooms}/{room}");
+    let host_state = format!("{host}/state");
+    let guest_state = format!("/api/listening/guest/{room}/state");
+    let track_id: i64 = e.state.db.lock().unwrap().query_row(
+        "SELECT id FROM tracks", [], |r| r.get(0)
+    ).unwrap();
+    let publish = |position, playing| json!({
+        "queue": [track_id, track_id],
+        "trackId": track_id, "queueIndex": 1, "positionSecs": position, "playing": playing,
+    });
+    let (status, _, _) = send(&app, request(Method::PUT, &host_state, &admin, Some(publish(0.03, true)))).await;
+    assert_eq!(status, StatusCode::OK);
+
+    let join = |invite| json!({ "inviteCode": invite, "displayName": "  Listener 🎵  " });
+    let join_path = "/api/listening/join";
+    for invalid in [" ".to_owned(), "bad\nname".to_owned(), "x".repeat(41)] {
+        let body = json!({ "inviteCode": invite, "displayName": invalid });
+        assert_eq!(call(&app, Method::POST, join_path, Some(body)).await.0, StatusCode::BAD_REQUEST);
+    }
+    assert_eq!(
+        call(&app, Method::POST, join_path, Some(json!({"inviteCode": invite}))).await.0,
+        StatusCode::UNPROCESSABLE_ENTITY,
+    );
+    let (status, grant) = call(&app, Method::POST, "/api/listening/join", Some(join(invite))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(grant["roomId"], room);
+    assert_eq!(grant["state"]["trackId"], track_id);
+    assert_eq!(grant["state"]["queueIndex"], 1);
+    assert_eq!(grant["state"]["queue"].as_array().unwrap().len(), 2);
+    assert_eq!(grant["state"]["playing"], true);
+    assert_eq!(grant["state"]["revision"], 1);
+    assert!(grant["state"]["serverTime"].as_i64() >= grant["state"]["updatedAt"].as_i64());
+    assert_eq!(grant["displayName"], "Listener 🎵");
+    let guest_id = grant["guestId"].as_str().unwrap();
+    uuid::Uuid::parse_str(guest_id).unwrap();
+    let token = grant["guestToken"].as_str().unwrap();
+    assert_ne!(guest_id, token);
+    let guest = format!("Bearer {token}");
+
+    for (method, path) in [
+        (Method::GET, host_state.as_str()),
+        (Method::PUT, host_state.as_str()),
+        (Method::GET, "/api/tracks"),
+        (Method::GET, "/api/settings"),
+        (Method::GET, &format!("/api/tracks/{track_id}/stream")),
+        (Method::GET, &format!("/api/listening/guest/{other_room}/state")),
+    ] {
+        assert_eq!(send(&app, request(method, path, &guest, None)).await.0, StatusCode::UNAUTHORIZED);
+    }
+
+    let (status, _, _) = send(&app, request(Method::PUT, &host_state, &admin, Some(publish(0.06, false)))).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, headers, bytes) = send(&app, request(Method::GET, &guest_state, &guest, None)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers[header::CACHE_CONTROL], "private, no-store");
+    let snapshot: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(snapshot["state"]["revision"], 2);
+    assert_eq!(snapshot["state"]["positionSecs"], 0.06);
+    assert_eq!(snapshot["state"]["playing"], false);
+
+    let stream = |id| format!("/api/listening/guest/{room}/tracks/{id}/stream?token={token}");
+    let range = Request::builder().uri(stream(track_id))
+        .header(header::RANGE, "bytes=0-3").body(Body::empty()).unwrap();
+    let (status, headers, bytes) = send(&app, range).await;
+    assert_eq!(status, StatusCode::PARTIAL_CONTENT);
+    assert!(headers[header::CONTENT_RANGE].to_str().unwrap().starts_with("bytes 0-3/"));
+    assert_eq!(headers[header::CACHE_CONTROL], "private, no-store");
+    assert_eq!(headers[header::REFERRER_POLICY], "no-referrer");
+    assert_eq!(bytes, b"RIFF");
+    assert_eq!(get(&app, &stream(track_id + 1)).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(get(&app, &format!("/api/tracks/{track_id}/stream?token={token}")).await.0, StatusCode::UNAUTHORIZED);
+
+    let guests = format!("{host}/guests");
+    let guest_base = format!("/api/listening/guest/{room}");
+    let search = format!("{guest_base}/search?q=album");
+    let guest_requests = format!("{guest_base}/requests");
+    let host_requests = format!("{host}/requests");
+    let track_request = || Some(json!({"trackId": track_id}));
+    let artwork = format!("{guest_base}/tracks/{track_id}/artwork");
+    let (status, headers, image) = send(&app, request(Method::GET, &artwork, &guest, None)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers[header::CONTENT_TYPE], "image/png");
+    assert_eq!(headers[header::CACHE_CONTROL], "private, no-store");
+    assert_eq!(image, PNG);
+    assert_eq!(call(&app, Method::GET, &artwork, None).await.0, StatusCode::UNAUTHORIZED);
+    let outside_queue = format!("/api/listening/guest/{other_room}/tracks/{track_id}/artwork");
+    assert_eq!(send(&app, request(Method::GET, &outside_queue, &guest, None)).await.0, StatusCode::UNAUTHORIZED);
+    let (status, other_guest) = call(&app, Method::POST, join_path, Some(join(other["inviteCode"].as_str().unwrap()))).await;
+    assert_eq!(status, StatusCode::OK);
+    let other_guest = format!("Bearer {}", other_guest["guestToken"].as_str().unwrap());
+    assert_eq!(send(&app, request(Method::GET, &outside_queue, &other_guest, None)).await.0, StatusCode::NOT_FOUND);
+    let parse = |bytes: Vec<u8>| serde_json::from_slice::<Value>(&bytes).unwrap();
+
+    for (method, path, token, body) in [
+        (Method::GET, search.clone(), &admin, None),
+        (Method::GET, guests.clone(), &guest, None),
+        (Method::GET, host_requests.clone(), &guest, None),
+        (Method::GET, format!("/api/listening/guest/{other_room}/search?q=album"), &guest, None),
+        (Method::POST, format!("/api/listening/guest/{other_room}/requests"), &guest, track_request()),
+    ] {
+        assert_eq!(send(&app, request(method, &path, token, body)).await.0, StatusCode::UNAUTHORIZED);
+    }
+    let (status, _, bytes) = send(&app, request(Method::GET, &guests, &admin, None)).await;
+    assert_eq!(status, StatusCode::OK);
+    let listed = parse(bytes);
+    let member = &listed["guests"][0];
+    assert_eq!(member["guestId"], guest_id);
+    assert_eq!(member["displayName"], "Listener 🎵");
+    assert_eq!(member.as_object().unwrap().len(), 5);
+    assert!(member["lastSeenAt"].as_i64().unwrap() >= member["joinedAt"].as_i64().unwrap());
+
+    let (status, _, bytes) = send(&app, request(Method::GET, &search, &guest, None)).await;
+    assert_eq!(status, StatusCode::OK);
+    let found = parse(bytes);
+    assert_eq!(found["tracks"].as_array().unwrap().len(), 1);
+    assert_eq!(found["tracks"][0]["trackId"], track_id);
+    assert_eq!(found["tracks"][0].as_object().unwrap().len(), 5);
+
+    let (status, second) = call(&app, Method::POST, join_path, Some(join(invite))).await;
+    assert_eq!(status, StatusCode::OK);
+    let second_guest = format!("Bearer {}", second["guestToken"].as_str().unwrap());
+    assert_eq!(send(&app, request(Method::POST, &guest_requests, &guest, Some(json!({
+        "trackId": track_id + 1,
+    })))).await.0, StatusCode::NOT_FOUND);
+    let (status, _, bytes) = send(&app, request(Method::POST, &guest_requests, &guest, track_request())).await;
+    assert_eq!(status, StatusCode::OK);
+    let first = parse(bytes);
+    assert_eq!(first["request"]["guestId"], guest_id);
+    assert_eq!(first["request"]["trackId"], track_id);
+    let request_id = first["request"]["requestId"].as_str().unwrap();
+    let (status, _, bytes) = send(&app, request(Method::POST, &guest_requests, &second_guest, track_request())).await;
+    assert_eq!(status, StatusCode::OK);
+    let duplicate = parse(bytes);
+    assert_eq!(duplicate["request"]["requestId"], request_id);
+    assert_eq!(duplicate["request"]["guestId"], second["guestId"]);
+
+    let (_, _, bytes) = send(&app, request(Method::GET, &host_requests, &admin, None)).await;
+    assert_eq!(parse(bytes), json!({"requests": [first["request"]]}));
+    let other_requests = format!("{rooms}/{other_room}/requests");
+    let (_, _, bytes) = send(&app, request(Method::GET, &other_requests, &admin, None)).await;
+    assert_eq!(parse(bytes), json!({"requests": []}));
+    let wrong_room = format!("{other_requests}/{request_id}/approve");
+    assert_eq!(send(&app, request(Method::POST, &wrong_room, &admin, None)).await.0, StatusCode::NOT_FOUND);
+
+    let approve = format!("{host_requests}/{request_id}/approve");
+    let dismiss = format!("{host_requests}/{request_id}/dismiss");
+    let (status, _, bytes) = send(&app, request(Method::POST, &approve, &admin, None)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(parse(bytes), json!({"trackId": track_id}));
+    let (status, _, bytes) = send(&app, request(Method::GET, &guest_requests, &guest, None)).await;
+    assert_eq!(status, StatusCode::OK);
+    let own = parse(bytes);
+    assert_eq!(own["requests"][0]["status"], "pending");
+    assert_eq!(own["requests"][0]["decidedAt"], Value::Null);
+
+    let confirmation = |queue: Vec<i64>| Some(json!({
+        "queue": queue, "approvedRequestId": request_id,
+        "trackId": track_id, "queueIndex": 0, "positionSecs": 0, "playing": false,
+    }));
+    let unknown_track = confirmation(vec![track_id, track_id + 1000]);
+    assert_eq!(send(&app, request(Method::PUT, &host_state, &admin, unknown_track)).await.0, StatusCode::BAD_REQUEST);
+    let (_, _, bytes) = send(&app, request(Method::GET, &host_requests, &admin, None)).await;
+    assert_eq!(parse(bytes), json!({"requests": [first["request"]]}));
+
+    let (status, _, bytes) = send(&app, request(Method::PUT, &host_state, &admin, confirmation(vec![track_id]))).await;
+    assert_eq!(status, StatusCode::OK);
+    let confirmed = parse(bytes);
+    let (status, _, bytes) = send(&app, request(Method::PUT, &host_state, &admin, confirmation(vec![track_id, track_id]))).await;
+    assert_eq!(status, StatusCode::OK);
+    let retried = parse(bytes);
+    assert_eq!(retried["state"]["revision"], confirmed["state"]["revision"]);
+    assert_eq!(retried["state"]["queue"], confirmed["state"]["queue"]);
+    let (_, _, bytes) = send(&app, request(Method::GET, &guest_requests, &second_guest, None)).await;
+    let second_history = parse(bytes);
+    assert_eq!(second_history["requests"][0]["status"], "approved");
+    assert_eq!(second_history["requests"][0]["guestId"], second["guestId"]);
+    assert!(second_history["requests"][0]["decidedAt"].is_number());
+    assert_eq!(send(&app, request(Method::POST, &dismiss, &admin, None)).await.0, StatusCode::NOT_FOUND);
+    let (_, _, bytes) = send(&app, request(Method::POST, &guest_requests, &guest, track_request())).await;
+    let pending = parse(bytes);
+    let dismiss = format!("{host_requests}/{}/dismiss", pending["request"]["requestId"].as_str().unwrap());
+    assert_eq!(send(&app, request(Method::POST, &dismiss, &admin, None)).await.0, StatusCode::NO_CONTENT);
+    let (_, _, bytes) = send(&app, request(Method::GET, &guest_requests, &guest, None)).await;
+    assert_eq!(parse(bytes)["requests"][0]["status"], "dismissed");
+    let (_, _, bytes) = send(&app, request(Method::GET, &guest_requests, &second_guest, None)).await;
+    assert_eq!(parse(bytes)["requests"].as_array().unwrap().len(), 1);
+    assert_eq!(send(&app, request(Method::POST, &guest_requests, &guest, track_request())).await.0, StatusCode::OK);
+
+    let close_invite = format!("{host}/invite?keepGuests=true");
+    assert_eq!(send(&app, request(Method::DELETE, &close_invite, &admin, None)).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(call(&app, Method::POST, join_path, Some(join(invite))).await.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(send(&app, request(Method::GET, &guest_state, &guest, None)).await.0, StatusCode::OK);
+
+    let full_length = 128 * 1024;
+    std::fs::OpenOptions::new().write(true)
+        .open(e.lib.path().join("Album One/01 - Song.wav")).unwrap()
+        .set_len(full_length).unwrap();
+    let active = app.clone().oneshot(request(Method::GET, &stream(track_id), &guest, None))
+        .await.unwrap();
+    assert_eq!(active.status(), StatusCode::OK);
+    let kick = format!("{guests}/{guest_id}");
+    assert_eq!(send(&app, request(Method::DELETE, &kick, &guest, None)).await.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(send(&app, request(Method::DELETE, &kick, &admin, None)).await.0, StatusCode::NO_CONTENT);
+    let buffered = active.into_body().collect().await.unwrap().to_bytes();
+    assert!(buffered.len() < full_length as usize);
+    for (method, path, body) in [
+        (Method::GET, guest_state.clone(), None),
+        (Method::GET, search, None),
+        (Method::GET, artwork, None),
+        (Method::GET, guest_requests.clone(), None),
+        (Method::POST, guest_requests, track_request()),
+        (Method::GET, stream(track_id), None),
+    ] {
+        assert_eq!(send(&app, request(method, &path, &guest, body)).await.0, StatusCode::UNAUTHORIZED);
+    }
+    assert_eq!(send(&app, request(Method::GET, &guest_state, &second_guest, None)).await.0, StatusCode::OK);
+    let (_, _, bytes) = send(&app, request(Method::GET, &host_requests, &admin, None)).await;
+    assert_eq!(parse(bytes), json!({"requests": []}));
+
+    let empty = json!({"queue": [], "trackId": null, "positionSecs": 0, "playing": false});
+    assert_eq!(send(&app, request(Method::PUT, &host_state, &admin, Some(empty))).await.0, StatusCode::OK);
+    let second_token = second["guestToken"].as_str().unwrap();
+    let second_stream = stream(track_id).replace(token, second_token);
+    assert_eq!(get(&app, &second_stream).await.0, StatusCode::NOT_FOUND);
+
+    let invite_path = format!("{host}/invite");
+    let (status, _, bytes) = send(&app, request(Method::POST, &invite_path, &admin, None)).await;
+    assert_eq!(status, StatusCode::OK);
+    let rotated: Value = serde_json::from_slice(&bytes).unwrap();
+    let new_invite = rotated["inviteCode"].as_str().unwrap();
+    assert_eq!(send(&app, request(Method::GET, &guest_state, &second_guest, None)).await.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(call(&app, Method::POST, "/api/listening/join", Some(join(invite))).await.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(send(&app, request(Method::GET, &guest_state, &guest, None)).await.0, StatusCode::UNAUTHORIZED);
+    let (status, grant) = call(&app, Method::POST, "/api/listening/join", Some(join(new_invite))).await;
+    assert_eq!(status, StatusCode::OK);
+    let new_guest = format!("Bearer {}", grant["guestToken"].as_str().unwrap());
+    assert_eq!(send(&app, request(Method::DELETE, &invite_path, &admin, None)).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(send(&app, request(Method::GET, &guest_state, &new_guest, None)).await.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(call(&app, Method::POST, "/api/listening/join", Some(join(new_invite))).await.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(send(&app, request(Method::DELETE, &host, &admin, None)).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(send(&app, request(Method::GET, &host_state, &admin, None)).await.0, StatusCode::NOT_FOUND);
+}
+
+
 fn env() -> Env {
     let data = tempfile::tempdir().unwrap();
     let lib = tempfile::tempdir().unwrap();
-    let cfg = Config::for_paths(data.path().to_path_buf(), lib.path().to_path_buf());
+    let mut cfg = Config::for_paths(data.path().to_path_buf(), lib.path().to_path_buf());
+    cfg.auth_setup_code = Some(TEST_SETUP_CODE.into());
     let conn = db::open(&cfg.db_path()).unwrap();
     let state = AppState::new(std::sync::Arc::new(std::sync::Mutex::new(conn)), cfg);
-    Env { app: hitori::api::router(state.clone()), state, _data: data, lib }
+    Env { app: test_router(state.clone()), state, _data: data, lib }
 }
 
 fn write_sample_library(root: &Path) {
@@ -2656,6 +3056,7 @@ async fn playlist_downloads_skip_only_completed_provenance_linked_to_library() {
     let downloader = data.path().join("yt-dlp");
     let mut cfg = Config::for_paths(data.path().to_path_buf(), lib.path().to_path_buf());
     cfg.ytdlp_bin = downloader.to_string_lossy().into_owned();
+    cfg.auth_setup_code = Some(TEST_SETUP_CODE.into());
     let conn = db::open(&cfg.db_path()).unwrap();
     let track_id = insert_track(
         &conn, "song.mp3", "Same Song", "Artist", "Album", 2024, "Pop", "mp3", 180.0, 100, 0,
@@ -2699,7 +3100,7 @@ async fn playlist_downloads_skip_only_completed_provenance_linked_to_library() {
     std::fs::set_permissions(&downloader, std::fs::Permissions::from_mode(0o755)).unwrap();
 
     let state = AppState::new(std::sync::Arc::new(std::sync::Mutex::new(conn)), cfg);
-    let app = hitori::api::router(state.clone());
+    let app = test_router(state.clone());
     let (status, preview) = call(
         &app, Method::POST, "/api/downloads/playlist/preview", Some(json!({ "url": playlist_url })),
     )
@@ -3934,4 +4335,862 @@ async fn download_queue_returns_all_active_jobs_and_bulk_cancels_queued() {
     let (s, cancelled) = call(&e.app, Method::POST, "/api/downloads/cancel-queued", None).await;
     assert_eq!(s, StatusCode::OK);
     assert_eq!(cancelled["cancelled"], 0);
+}
+
+#[tokio::test]
+async fn saved_rooms_crud_start_reopen_background_and_revocation() {
+    let e = scanned_env().await;
+    let app = hitori::api::router(e.state.clone());
+    let (_, _, bytes) = send(&app, auth_post("/api/auth/setup", json!({
+        "setupCode": TEST_SETUP_CODE, "username": "admin", "password": TEST_PASSWORD,
+    }), &[("X-Hitori-Auth-Mode", "bearer")])).await;
+    let admin = format!(
+        "Bearer {}",
+        serde_json::from_slice::<Value>(&bytes).unwrap()["token"].as_str().unwrap()
+    );
+    let request = |method, uri: &str, token: &str, body: Option<Value>| {
+        let mut req = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(header::AUTHORIZATION, token);
+        let body = if let Some(json) = body {
+            req = req.header(header::CONTENT_TYPE, "application/json");
+            Body::from(json.to_string())
+        } else {
+            Body::empty()
+        };
+        req.body(body).unwrap()
+    };
+    let parse = |bytes: Vec<u8>| serde_json::from_slice::<Value>(&bytes).unwrap();
+    let (artwork_id, track_id): (i64, i64) = e.state.db.lock().unwrap().query_row(
+        "SELECT artwork_id, id FROM tracks WHERE artwork_id IS NOT NULL LIMIT 1",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    ).unwrap();
+
+    assert_eq!(send(&app, request(Method::GET, "/api/listening/saved-rooms", &admin, None)).await.0, StatusCode::OK);
+    let (status, _, bytes) = send(&app, request(Method::POST, "/api/listening/saved-rooms", &admin, Some(json!({
+        "name": "  Sunday Focus  ", "backgroundArtworkId": artwork_id,
+    })))).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let created = parse(bytes);
+    let saved_id = created["id"].as_str().unwrap().to_string();
+    assert_eq!(created["name"], "Sunday Focus");
+    assert_eq!(created["backgroundArtworkId"], artwork_id);
+    assert!(created["createdAt"].as_i64().unwrap() > 1_000_000_000_000);
+    assert_eq!(created["createdAt"], created["updatedAt"]);
+
+    let (status, _, bytes) = send(&app, request(Method::GET, "/api/listening/saved-rooms", &admin, None)).await;
+    assert_eq!(status, StatusCode::OK);
+    let listed = parse(bytes);
+    assert_eq!(listed["rooms"].as_array().unwrap().len(), 1);
+    assert_eq!(listed["rooms"][0]["id"], saved_id);
+    assert_eq!(listed["rooms"][0]["backgroundArtworkId"], artwork_id);
+
+    // Host artwork picker and host-authenticated artwork bytes.
+    let (status, _, bytes) = send(&app, request(Method::GET, "/api/listening/saved-rooms/artwork", &admin, None)).await;
+    assert_eq!(status, StatusCode::OK);
+    let picker = parse(bytes);
+    let options = picker["artworks"].as_array().unwrap();
+    assert!(options.len() <= 100);
+    let option = options.iter().find(|art| art["id"] == artwork_id).expect("picker includes track artwork");
+    assert_eq!(option["mime"], "image/png");
+    assert!(option["createdAt"].as_i64().unwrap() > 1_000_000_000_000);
+    assert!(option.get("sampleTitle").is_some());
+    assert!(option.get("sampleArtist").is_some());
+    let host_art = format!("/api/listening/saved-rooms/artwork/{artwork_id}");
+    let (status, headers, image) = send(&app, request(Method::GET, &host_art, &admin, None)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers[header::CONTENT_TYPE], "image/png");
+    assert_eq!(image, PNG);
+    assert_eq!(call(&app, Method::GET, &host_art, None).await.0, StatusCode::UNAUTHORIZED);
+
+    // Rename preserves the background; invalid artwork/name are rejected.
+    let (status, _, bytes) = send(&app, request(Method::PATCH, &format!("/api/listening/saved-rooms/{saved_id}"), &admin, Some(json!({
+        "name": "Deep Focus",
+    })))).await;
+    assert_eq!(status, StatusCode::OK);
+    let renamed = parse(bytes);
+    assert_eq!(renamed["name"], "Deep Focus");
+    assert_eq!(renamed["backgroundArtworkId"], artwork_id);
+    assert_eq!(send(&app, request(Method::PATCH, &format!("/api/listening/saved-rooms/{saved_id}"), &admin, Some(json!({
+        "backgroundArtworkId": 999_999,
+    })))).await.0, StatusCode::BAD_REQUEST);
+    assert_eq!(send(&app, request(Method::PATCH, &format!("/api/listening/saved-rooms/{saved_id}"), &admin, Some(json!({
+        "name": "   ",
+    })))).await.0, StatusCode::BAD_REQUEST);
+    assert_eq!(send(&app, request(Method::PATCH, &format!("/api/listening/saved-rooms/{saved_id}"), &admin, Some(json!({
+        "name": "x".repeat(61),
+    })))).await.0, StatusCode::BAD_REQUEST);
+    let (status, _, bytes) = send(&app, request(Method::PATCH, &format!("/api/listening/saved-rooms/{saved_id}"), &admin, Some(json!({
+        "backgroundArtworkId": Value::Null,
+    })))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(parse(bytes)["backgroundArtworkId"], Value::Null);
+    let (status, _, bytes) = send(&app, request(Method::PATCH, &format!("/api/listening/saved-rooms/{saved_id}"), &admin, Some(json!({
+        "backgroundArtworkId": artwork_id,
+    })))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(parse(bytes)["backgroundArtworkId"], artwork_id);
+
+    // Start (201), then a repeated start reopens the same live room with the same invite.
+    let start = format!("/api/listening/saved-rooms/{saved_id}/start");
+    let (status, _, bytes) = send(&app, request(Method::POST, &start, &admin, None)).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let started = parse(bytes);
+    let room_id = started["roomId"].as_str().unwrap().to_string();
+    let invite = started["inviteCode"].as_str().unwrap().to_string();
+    assert_eq!(started["savedRoomId"], saved_id);
+    assert_eq!(started["backgroundArtworkId"], artwork_id);
+    assert!(started.get("backgroundArtworkUrl").is_none());
+
+    let (status, _, bytes) = send(&app, request(Method::POST, &start, &admin, None)).await;
+    assert_eq!(status, StatusCode::OK);
+    let reopened = parse(bytes);
+    assert_eq!(reopened["roomId"], room_id);
+    assert_eq!(reopened["inviteCode"], invite);
+
+    let (status, grant) = call(&app, Method::POST, "/api/listening/join", Some(json!({
+        "inviteCode": invite, "displayName": "Guest",
+    }))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(grant["backgroundArtworkId"], artwork_id);
+    let guest = format!("Bearer {}", grant["guestToken"].as_str().unwrap());
+    let guest_state = format!("/api/listening/guest/{room_id}/state");
+    let (status, _, bytes) = send(&app, request(Method::GET, &guest_state, &guest, None)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(parse(bytes)["backgroundArtworkId"], artwork_id);
+
+    let background = format!("/api/listening/guest/{room_id}/background");
+    let (status, headers, image) = send(&app, request(Method::GET, &background, &guest, None)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers[header::CONTENT_TYPE], "image/png");
+    assert_eq!(headers[header::CACHE_CONTROL], "private, no-store");
+    assert_eq!(image, PNG);
+    assert_eq!(send(&app, request(Method::GET, &background, "Bearer invalid", None)).await.0, StatusCode::UNAUTHORIZED);
+    // Compatibility alias used by the current guest client.
+    let background_alias = format!("/api/listening/guest/{room_id}/artwork");
+    assert_eq!(send(&app, request(Method::GET, &background_alias, &guest, None)).await.0, StatusCode::OK);
+    let (status, _, bytes) = send(&app, request(Method::GET, &format!("/api/listening/rooms/{room_id}/state"), &admin, None)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(parse(bytes)["backgroundArtworkId"], artwork_id);
+
+    // Host live background updates persist to the linked saved room and are guest-visible.
+    let live_background = format!("/api/listening/rooms/{room_id}/background");
+    let (status, _, bytes) = send(&app, request(Method::PATCH, &live_background, &admin, Some(json!({
+        "backgroundArtworkId": Value::Null,
+    })))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(parse(bytes)["backgroundArtworkId"], Value::Null);
+    assert_eq!(send(&app, request(Method::GET, &background, &guest, None)).await.0, StatusCode::NOT_FOUND);
+    let (status, _, bytes) = send(&app, request(Method::GET, &guest_state, &guest, None)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(parse(bytes)["backgroundArtworkId"], Value::Null);
+    assert_eq!(send(&app, request(Method::PATCH, &live_background, &admin, Some(json!({
+        "backgroundArtworkId": 999_999,
+    })))).await.0, StatusCode::BAD_REQUEST);
+    let (status, _, bytes) = send(&app, request(Method::PATCH, &live_background, &admin, Some(json!({
+        "backgroundArtworkId": artwork_id,
+    })))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(parse(bytes)["backgroundArtworkId"], artwork_id);
+    assert_eq!(send(&app, request(Method::GET, &background, &guest, None)).await.0, StatusCode::OK);
+    let (status, _, bytes) = send(&app, request(Method::GET, "/api/listening/saved-rooms", &admin, None)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(parse(bytes)["rooms"][0]["backgroundArtworkId"], artwork_id);
+
+    // Reopening an active saved room keeps the guest session alive.
+    let (status, _, _) = send(&app, request(Method::POST, &start, &admin, None)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(send(&app, request(Method::GET, &guest_state, &guest, None)).await.0, StatusCode::OK);
+
+    // Guest requests remain room-scoped and the room queue still streams normally.
+    assert_eq!(
+        send(&app, request(Method::GET, &format!("/api/listening/guest/{room_id}/tracks/{track_id}/artwork"), &guest, None)).await.0,
+        StatusCode::NOT_FOUND
+    );
+
+    // Closing the live room invalidates guest access; reopening from the saved ID works.
+    assert_eq!(send(&app, request(Method::DELETE, &format!("/api/listening/rooms/{room_id}"), &admin, None)).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(send(&app, request(Method::GET, &background, &guest, None)).await.0, StatusCode::UNAUTHORIZED);
+
+    // Concurrent starts after close create exactly one live room and reuse its id.
+    let (first, second) = tokio::join!(
+        send(&app, request(Method::POST, &start, &admin, None)),
+        send(&app, request(Method::POST, &start, &admin, None)),
+    );
+    let (first_status, _, first_bytes) = first;
+    let (second_status, _, second_bytes) = second;
+    assert!(
+        matches!(
+            (first_status, second_status),
+            (StatusCode::CREATED, StatusCode::OK) | (StatusCode::OK, StatusCode::CREATED)
+        ),
+        "unexpected statuses: {first_status} {second_status}"
+    );
+    let first_start = parse(first_bytes);
+    let second_start = parse(second_bytes);
+    let new_room = first_start["roomId"].as_str().unwrap().to_string();
+    assert_ne!(new_room, room_id);
+    assert_eq!(second_start["roomId"], new_room);
+    assert_eq!(first_start["savedRoomId"], saved_id);
+    assert_eq!(first_start["backgroundArtworkId"], artwork_id);
+
+    // A new router (fresh live-room map, same DB) can reopen the saved room: app-restart path.
+    let restarted = hitori::api::router(e.state.clone());
+    let (_, _, bytes) = send(&restarted, auth_post("/api/auth/login", json!({
+        "username": "admin", "password": TEST_PASSWORD,
+    }), &[("X-Hitori-Auth-Mode", "bearer")])).await;
+    let restarted_admin = format!(
+        "Bearer {}",
+        serde_json::from_slice::<Value>(&bytes).unwrap()["token"].as_str().unwrap()
+    );
+    let (status, _, bytes) = send(&restarted, request(Method::POST, &start, &restarted_admin, None)).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let after_restart = parse(bytes);
+    assert_eq!(after_restart["savedRoomId"], saved_id);
+    assert_eq!(after_restart["backgroundArtworkId"], artwork_id);
+    assert_eq!(after_restart["state"]["queue"], json!([]));
+
+    // Deleting the saved room closes its live rooms and invalidates guest tokens.
+    let restarted_room = after_restart["roomId"].as_str().unwrap().to_string();
+    let restarted_invite = after_restart["inviteCode"].as_str().unwrap().to_string();
+    let (status, restarted_grant) = call(&restarted, Method::POST, "/api/listening/join", Some(json!({
+        "inviteCode": restarted_invite, "displayName": "Guest 2",
+    }))).await;
+    assert_eq!(status, StatusCode::OK);
+    let restarted_guest = format!("Bearer {}", restarted_grant["guestToken"].as_str().unwrap());
+    let restarted_background = format!("/api/listening/guest/{restarted_room}/background");
+    assert_eq!(send(&restarted, request(Method::GET, &restarted_background, &restarted_guest, None)).await.0, StatusCode::OK);
+
+    assert_eq!(send(&restarted, request(Method::DELETE, &format!("/api/listening/saved-rooms/{saved_id}"), &restarted_admin, None)).await.0, StatusCode::NO_CONTENT);
+    // Deleting a saved room must not end the already-started live room; only future starts 404.
+    assert_eq!(send(&restarted, request(Method::GET, &restarted_background, &restarted_guest, None)).await.0, StatusCode::OK);
+    assert_eq!(send(&restarted, request(Method::POST, &start, &restarted_admin, None)).await.0, StatusCode::NOT_FOUND);
+    let (_, _, bytes) = send(&app, request(Method::GET, "/api/listening/saved-rooms", &admin, None)).await;
+    assert_eq!(parse(bytes)["rooms"], json!([]));
+}
+
+#[tokio::test]
+async fn listening_dj_roles_and_commands() {
+    let e = scanned_env().await;
+    let app = hitori::api::router(e.state.clone());
+    let (_, _, bytes) = send(&app, auth_post("/api/auth/setup", json!({
+        "setupCode": TEST_SETUP_CODE, "username": "admin", "password": TEST_PASSWORD,
+    }), &[("X-Hitori-Auth-Mode", "bearer")])).await;
+    let admin = format!(
+        "Bearer {}",
+        serde_json::from_slice::<Value>(&bytes).unwrap()["token"].as_str().unwrap()
+    );
+    let request = |method, uri: &str, token: &str, body: Option<Value>| {
+        let mut req = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(header::AUTHORIZATION, token);
+        let body = if let Some(json) = body {
+            req = req.header(header::CONTENT_TYPE, "application/json");
+            Body::from(json.to_string())
+        } else {
+            Body::empty()
+        };
+        req.body(body).unwrap()
+    };
+    let parse = |bytes: Vec<u8>| serde_json::from_slice::<Value>(&bytes).unwrap();
+    let track_id: i64 = e.state.db.lock().unwrap()
+        .query_row("SELECT id FROM tracks LIMIT 1", [], |r| r.get(0)).unwrap();
+    let library_only_id = {
+        let conn = e.state.db.lock().unwrap();
+        insert_track(
+            &conn, "Library Only.mp3", "Library Only", "Artist", "Album", 2024, "Pop", "mp3", 180.0, 1, 0,
+        )
+    };
+
+    let (status, _, bytes) = send(&app, request(Method::POST, "/api/listening/rooms", &admin, None)).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let created = parse(bytes);
+    let room_id = created["roomId"].as_str().unwrap().to_string();
+    let invite = created["inviteCode"].as_str().unwrap().to_string();
+    let host = format!("/api/listening/rooms/{room_id}");
+    let (status, _, _) = send(&app, request(Method::PUT, &format!("{host}/state"), &admin, Some(json!({
+        "queue": [track_id], "trackId": track_id, "queueIndex": 0, "positionSecs": 0.0, "playing": false,
+    })))).await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, grant) = call(&app, Method::POST, "/api/listening/join", Some(json!({
+        "inviteCode": invite, "displayName": "DJ Guest",
+    }))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(grant["trusted"], false);
+    let guest_id = grant["guestId"].as_str().unwrap().to_string();
+    let token = grant["guestToken"].as_str().unwrap().to_string();
+    let guest = format!("Bearer {token}");
+    let guest_base = format!("/api/listening/guest/{room_id}");
+    let guest_state = format!("{guest_base}/state");
+    let control = format!("{guest_base}/control");
+    let (status, _, bytes) = send(&app, request(Method::GET, &guest_state, &guest, None)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(parse(bytes)["trusted"], false);
+
+    let (_, _, bytes) = send(&app, request(Method::GET, &format!("{host}/guests"), &admin, None)).await;
+    let members = parse(bytes);
+    assert_eq!(members["guests"][0]["guestId"], guest_id);
+    assert_eq!(members["guests"][0]["trusted"], false);
+    assert_eq!(members["guests"][0].as_object().unwrap().len(), 5);
+
+    // Listener remains read-only until promoted.
+    assert_eq!(send(&app, request(Method::POST, &control, &guest, Some(json!({"action": "pause"})))).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(
+        send(&app, request(Method::POST, &control, &guest, Some(json!({"action": "queueTrack", "trackId": library_only_id})))).await.0,
+        StatusCode::FORBIDDEN
+    );
+
+    let role = format!("{host}/guests/{guest_id}");
+    let (status, _, bytes) = send(&app, request(Method::PATCH, &role, &admin, Some(json!({"trusted": true})))).await;
+    assert_eq!(status, StatusCode::OK);
+    let promoted = parse(bytes);
+    assert_eq!(promoted["guestId"], guest_id);
+    assert_eq!(promoted["displayName"], "DJ Guest");
+    assert_eq!(promoted["trusted"], true);
+    let (_, _, bytes) = send(&app, request(Method::GET, &guest_state, &guest, None)).await;
+    assert_eq!(parse(bytes)["trusted"], true);
+
+    for body in [
+        json!({"action": "bogus"}),
+        json!({"action": "playTrack", "trackId": track_id + 1000}),
+        json!({"action": "queueTrack", "trackId": track_id + 1000}),
+        json!({"action": "move", "toIndex": 5}),
+        json!({"action": "move", "toIndex": -1}),
+        json!({"action": "seek", "positionSecs": -1.0}),
+    ] {
+        assert_eq!(
+            send(&app, request(Method::POST, &control, &guest, Some(body))).await.0,
+            StatusCode::BAD_REQUEST
+        );
+    }
+
+    let commands = format!("{host}/commands");
+    let ack = format!("{host}/commands/ack");
+    let (status, _, bytes) = send(&app, request(Method::POST, &control, &guest, Some(json!({
+        "action": "seek", "positionSecs": 12.5,
+    })))).await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let accepted = parse(bytes);
+    let command_id = accepted["commandId"].as_i64().unwrap();
+    assert!(accepted["queuedAt"].as_i64().unwrap() > 1_000_000_000_000);
+    let (status, _, bytes) = send(&app, request(Method::GET, &commands, &admin, None)).await;
+    assert_eq!(status, StatusCode::OK);
+    let feed = parse(bytes);
+    assert_eq!(feed["commands"][0]["id"], command_id);
+    assert_eq!(feed["commands"][0]["guestId"], guest_id);
+    assert_eq!(feed["commands"][0]["displayName"], "DJ Guest");
+    assert_eq!(feed["commands"][0]["action"], "seek");
+    assert_eq!(feed["commands"][0]["positionSecs"], 12.5);
+    assert!(feed["commands"][0]["createdAt"].as_i64().unwrap() > 1_000_000_000_000);
+
+    assert_eq!(
+        send(&app, request(Method::POST, &ack, &admin, Some(json!({"ids": [command_id]})))).await.0,
+        StatusCode::NO_CONTENT
+    );
+    let (_, _, bytes) = send(&app, request(Method::GET, &commands, &admin, None)).await;
+    assert_eq!(parse(bytes)["commands"], json!([]));
+
+    // DJ quick actions: queue and play a library track that is not in the current queue.
+    let (status, _, bytes) = send(&app, request(Method::POST, &control, &guest, Some(json!({
+        "action": "queueTrack", "trackId": library_only_id,
+    })))).await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let queue_command = parse(bytes)["commandId"].as_i64().unwrap();
+    let (status, _, bytes) = send(&app, request(Method::POST, &control, &guest, Some(json!({
+        "action": "playTrack", "trackId": library_only_id,
+    })))).await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let play_command = parse(bytes)["commandId"].as_i64().unwrap();
+    let (_, _, bytes) = send(&app, request(Method::GET, &commands, &admin, None)).await;
+    let quick = parse(bytes);
+    let quick = quick["commands"].as_array().unwrap();
+    assert_eq!(quick.len(), 2);
+    assert_eq!(quick[0]["action"], "queueTrack");
+    assert_eq!(quick[0]["trackId"], library_only_id);
+    assert_eq!(quick[1]["action"], "playTrack");
+    assert_eq!(quick[1]["trackId"], library_only_id);
+    assert_eq!(
+        send(&app, request(Method::POST, &ack, &admin, Some(json!({"ids": [queue_command, play_command]})))).await.0,
+        StatusCode::NO_CONTENT
+    );
+
+    // Fill the 32-command queue, then reject the next command.
+    for _ in 0..32 {
+        assert_eq!(
+            send(&app, request(Method::POST, &control, &guest, Some(json!({"action": "pause"})))).await.0,
+            StatusCode::ACCEPTED
+        );
+    }
+    assert_eq!(
+        send(&app, request(Method::POST, &control, &guest, Some(json!({"action": "pause"})))).await.0,
+        StatusCode::CONFLICT
+    );
+
+    // Demotion clears that guest's pending commands and restores read-only permissions.
+    assert_eq!(
+        send(&app, request(Method::PATCH, &role, &admin, Some(json!({"trusted": false})))).await.0,
+        StatusCode::OK
+    );
+    let (_, _, bytes) = send(&app, request(Method::GET, &commands, &admin, None)).await;
+    assert_eq!(parse(bytes)["commands"], json!([]));
+    assert_eq!(
+        send(&app, request(Method::POST, &control, &guest, Some(json!({"action": "play"})))).await.0,
+        StatusCode::FORBIDDEN
+    );
+
+    // Kick also drops commands and revokes guest access entirely.
+    assert_eq!(
+        send(&app, request(Method::PATCH, &role, &admin, Some(json!({"trusted": true})))).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        send(&app, request(Method::POST, &control, &guest, Some(json!({"action": "next"})))).await.0,
+        StatusCode::ACCEPTED
+    );
+    assert_eq!(
+        send(&app, request(Method::DELETE, &role, &admin, None)).await.0,
+        StatusCode::NO_CONTENT
+    );
+    let (_, _, bytes) = send(&app, request(Method::GET, &commands, &admin, None)).await;
+    assert_eq!(parse(bytes)["commands"], json!([]));
+    assert_eq!(send(&app, request(Method::GET, &guest_state, &guest, None)).await.0, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn listening_wallpaper_guest_discover_and_download_limits() {
+    let e = scanned_env().await;
+    let app = hitori::api::router(e.state.clone());
+    let (_, _, bytes) = send(&app, auth_post("/api/auth/setup", json!({
+        "setupCode": TEST_SETUP_CODE, "username": "admin", "password": TEST_PASSWORD,
+    }), &[("X-Hitori-Auth-Mode", "bearer")])).await;
+    let admin = format!(
+        "Bearer {}",
+        serde_json::from_slice::<Value>(&bytes).unwrap()["token"].as_str().unwrap()
+    );
+    let request = |method, uri: &str, token: &str, body: Option<Value>| {
+        let mut req = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(header::AUTHORIZATION, token);
+        let body = if let Some(json) = body {
+            req = req.header(header::CONTENT_TYPE, "application/json");
+            Body::from(json.to_string())
+        } else {
+            Body::empty()
+        };
+        req.body(body).unwrap()
+    };
+    let parse = |bytes: Vec<u8>| serde_json::from_slice::<Value>(&bytes).unwrap();
+    let track_id: i64 = e.state.db.lock().unwrap()
+        .query_row("SELECT id FROM tracks LIMIT 1", [], |r| r.get(0)).unwrap();
+
+    let (_, _, bytes) = send(&app, request(Method::POST, "/api/listening/rooms", &admin, None)).await;
+    let created = parse(bytes);
+    let room_id = created["roomId"].as_str().unwrap().to_string();
+    let invite = created["inviteCode"].as_str().unwrap().to_string();
+    let host = format!("/api/listening/rooms/{room_id}");
+    assert_eq!(
+        send(&app, request(Method::PUT, &format!("{host}/state"), &admin, Some(json!({
+            "queue": [track_id], "trackId": track_id, "queueIndex": 0, "positionSecs": 0.0, "playing": false,
+        })))).await.0,
+        StatusCode::OK
+    );
+    let (_, grant) = call(&app, Method::POST, "/api/listening/join", Some(json!({
+        "inviteCode": invite, "displayName": "Guest",
+    }))).await;
+    let guest_id = grant["guestId"].as_str().unwrap().to_string();
+    let token = grant["guestToken"].as_str().unwrap().to_string();
+    let guest = format!("Bearer {token}");
+    let guest_base = format!("/api/listening/guest/{room_id}");
+    let state_path = format!("{guest_base}/state");
+    let wallpaper_path = format!("{guest_base}/wallpaper");
+    let discover = format!("{guest_base}/discover?q=test&sources=youtube,spotify,soundcloud&type=tracks");
+    let discover_download = format!("{guest_base}/discover/download");
+    let role = format!("{host}/guests/{guest_id}");
+
+    // Wallpaper: none by default.
+    let (_, _, bytes) = send(&app, request(Method::GET, &state_path, &guest, None)).await;
+    assert_eq!(parse(bytes)["wallpaper"], json!({ "kind": "none" }));
+    assert_eq!(send(&app, request(Method::GET, &wallpaper_path, &guest, None)).await.0, StatusCode::NOT_FOUND);
+
+    // Local uploaded wallpaper is guest-readable; external is metadata-only.
+    let upload_name = format!("{}.png", uuid::Uuid::new_v4());
+    let upload_dir = e._data.path().join("uploads");
+    std::fs::create_dir_all(&upload_dir).unwrap();
+    std::fs::write(upload_dir.join(&upload_name), PNG).unwrap();
+    assert_eq!(
+        send(&app, request(Method::PUT, "/api/appearance", &admin, Some(json!({
+            "backgroundUrl": format!("/uploads/{upload_name}"),
+        })))).await.0,
+        StatusCode::OK
+    );
+    let (_, _, bytes) = send(&app, request(Method::GET, &state_path, &guest, None)).await;
+    assert_eq!(parse(bytes)["wallpaper"], json!({ "kind": "upload" }));
+    let (status, headers, image) = send(&app, request(Method::GET, &wallpaper_path, &guest, None)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers[header::CONTENT_TYPE], "image/png");
+    assert_eq!(headers[header::CACHE_CONTROL], "private, no-store");
+    assert_eq!(image, PNG);
+    assert_eq!(call(&app, Method::GET, &wallpaper_path, None).await.0, StatusCode::UNAUTHORIZED);
+
+    assert_eq!(
+        send(&app, request(Method::PUT, "/api/appearance", &admin, Some(json!({
+            "backgroundUrl": "https://example.com/wallpaper.jpg",
+        })))).await.0,
+        StatusCode::OK
+    );
+    let (_, _, bytes) = send(&app, request(Method::GET, &state_path, &guest, None)).await;
+    assert_eq!(
+        parse(bytes)["wallpaper"],
+        json!({ "kind": "external", "url": "https://example.com/wallpaper.jpg" })
+    );
+    assert_eq!(send(&app, request(Method::GET, &wallpaper_path, &guest, None)).await.0, StatusCode::NOT_FOUND);
+
+    assert_eq!(
+        send(&app, request(Method::PUT, "/api/appearance", &admin, Some(json!({
+            "backgroundUrl": "",
+        })))).await.0,
+        StatusCode::OK
+    );
+    let (_, _, bytes) = send(&app, request(Method::GET, &state_path, &guest, None)).await;
+    assert_eq!(parse(bytes)["wallpaper"], json!({ "kind": "none" }));
+
+    // Untrusted guests cannot search Discover or download; the old queue-download route is gone.
+    assert_eq!(send(&app, request(Method::GET, &discover, &guest, None)).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(
+        send(&app, request(Method::POST, &discover_download, &guest, Some(json!({
+            "source": "youtube", "url": "https://www.youtube.com/watch?v=K0HSD_i2DvA", "title": "Song",
+        })))).await.0,
+        StatusCode::FORBIDDEN
+    );
+    let removed = format!("{guest_base}/tracks/{track_id}/download");
+    assert_eq!(send(&app, request(Method::GET, &removed, &admin, None)).await.0, StatusCode::NOT_FOUND);
+
+    assert_eq!(
+        send(&app, request(Method::PATCH, &role, &admin, Some(json!({"trusted": true})))).await.0,
+        StatusCode::OK
+    );
+    let (status, _, bytes) = send(&app, request(Method::GET, &discover, &guest, None)).await;
+    assert!(
+        status == StatusCode::OK || status == StatusCode::SERVICE_UNAVAILABLE,
+        "unexpected discover status {status}"
+    );
+    if status == StatusCode::OK {
+        assert!(parse(bytes)["results"].is_array());
+    }
+    assert_eq!(
+        send(&app, request(Method::GET, &format!("{guest_base}/discover?q=test&type=playlists"), &guest, None)).await.0,
+        StatusCode::BAD_REQUEST
+    );
+
+    // Downloads reuse host validation; invalid attempts count against the per-hour rate limit.
+    let invalid = || json!({
+        "source": "bogus", "url": "https://www.youtube.com/watch?v=K0HSD_i2DvA", "title": "Song",
+    });
+    for _ in 0..20 {
+        assert_eq!(
+            send(&app, request(Method::POST, &discover_download, &guest, Some(invalid()))).await.0,
+            StatusCode::BAD_REQUEST
+        );
+    }
+    assert_eq!(
+        send(&app, request(Method::POST, &discover_download, &guest, Some(invalid()))).await.0,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    assert_eq!(
+        send(&app, request(Method::GET, &format!("{guest_base}/downloads/not-owned"), &guest, None)).await.0,
+        StatusCode::NOT_FOUND
+    );
+
+    // A second trusted guest cannot read another guest's job IDs.
+    let (_, second) = call(&app, Method::POST, "/api/listening/join", Some(json!({
+        "inviteCode": invite, "displayName": "Second",
+    }))).await;
+    let second_id = second["guestId"].as_str().unwrap().to_string();
+    let second_guest = format!("Bearer {}", second["guestToken"].as_str().unwrap());
+    assert_eq!(
+        send(&app, request(Method::PATCH, &format!("{host}/guests/{second_id}"), &admin, Some(json!({"trusted": true})))).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        send(&app, request(Method::GET, &format!("{guest_base}/downloads/not-owned"), &second_guest, None)).await.0,
+        StatusCode::NOT_FOUND
+    );
+}
+
+#[tokio::test]
+async fn listening_guest_download_job_ownership_and_status() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let data = tempfile::tempdir().unwrap();
+    let lib = tempfile::tempdir().unwrap();
+    let downloader = data.path().join("yt-dlp");
+    let mut cfg = Config::for_paths(data.path().to_path_buf(), lib.path().to_path_buf());
+    cfg.ytdlp_bin = downloader.to_string_lossy().into_owned();
+    cfg.auth_setup_code = Some(TEST_SETUP_CODE.into());
+    std::fs::write(
+        &downloader,
+        "#!/bin/sh\ncase \"$1\" in\n  --version) echo 2026.11.23;;\n  *) sleep 5; exit 1;;\nesac\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&downloader, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let conn = db::open(&cfg.db_path()).unwrap();
+    let parked_track = insert_track(
+        &conn, "completed.mp3", "Completed", "Artist", "Album", 2024, "Pop", "mp3", 180.0, 1, 0,
+    );
+    let state = AppState::new(std::sync::Arc::new(std::sync::Mutex::new(conn)), cfg);
+    let app = hitori::api::router(state.clone());
+    let (_, _, bytes) = send(&app, auth_post("/api/auth/setup", json!({
+        "setupCode": TEST_SETUP_CODE, "username": "admin", "password": TEST_PASSWORD,
+    }), &[("X-Hitori-Auth-Mode", "bearer")])).await;
+    let admin = format!(
+        "Bearer {}",
+        serde_json::from_slice::<Value>(&bytes).unwrap()["token"].as_str().unwrap()
+    );
+    let request = |method, uri: &str, token: &str, body: Option<Value>| {
+        let mut req = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(header::AUTHORIZATION, token);
+        let body = if let Some(json) = body {
+            req = req.header(header::CONTENT_TYPE, "application/json");
+            Body::from(json.to_string())
+        } else {
+            Body::empty()
+        };
+        req.body(body).unwrap()
+    };
+    let parse = |bytes: Vec<u8>| serde_json::from_slice::<Value>(&bytes).unwrap();
+
+    let (_, _, bytes) = send(&app, request(Method::POST, "/api/listening/rooms", &admin, None)).await;
+    let created = parse(bytes);
+    let room_id = created["roomId"].as_str().unwrap().to_string();
+    let invite = created["inviteCode"].as_str().unwrap().to_string();
+    let host = format!("/api/listening/rooms/{room_id}");
+    let guest_base = format!("/api/listening/guest/{room_id}");
+
+    let (_, grant) = call(&app, Method::POST, "/api/listening/join", Some(json!({
+        "inviteCode": invite, "displayName": "DJ Guest",
+    }))).await;
+    let guest_id = grant["guestId"].as_str().unwrap().to_string();
+    let guest = format!("Bearer {}", grant["guestToken"].as_str().unwrap());
+    assert_eq!(
+        send(&app, request(Method::PATCH, &format!("{host}/guests/{guest_id}"), &admin, Some(json!({"trusted": true})))).await.0,
+        StatusCode::OK
+    );
+
+    let download_path = format!("{guest_base}/discover/download");
+    let (status, _, bytes) = send(&app, request(Method::POST, &download_path, &guest, Some(json!({
+        "source": "youtube",
+        "url": "https://www.youtube.com/watch?v=K0HSD_i2DvA",
+        "title": "Song",
+        "artist": "Artist",
+    })))).await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let queued = parse(bytes);
+    let job_id = queued["id"].as_str().unwrap().to_string();
+    assert!(queued["status"].is_string());
+    {
+        let conn = state.db.lock().unwrap();
+        conn.execute(
+            "UPDATE download_jobs SET status='completed', track_id=?1, updated_at=?2 WHERE id=?3",
+            params![parked_track, db::now_secs(), job_id],
+        )
+        .unwrap();
+    }
+
+    let status_path = format!("{guest_base}/downloads/{job_id}");
+    let (status, _, bytes) = send(&app, request(Method::GET, &status_path, &guest, None)).await;
+    assert_eq!(status, StatusCode::OK);
+    let job = parse(bytes);
+    assert_eq!(job["id"], job_id);
+    assert_eq!(job["title"], "Song");
+    assert_eq!(job["status"], "completed");
+    assert_eq!(job["trackId"], parked_track);
+    assert!(job.get("error").is_some());
+
+    let (_, second) = call(&app, Method::POST, "/api/listening/join", Some(json!({
+        "inviteCode": invite, "displayName": "Other",
+    }))).await;
+    let second_id = second["guestId"].as_str().unwrap().to_string();
+    let second_guest = format!("Bearer {}", second["guestToken"].as_str().unwrap());
+    assert_eq!(
+        send(&app, request(Method::PATCH, &format!("{host}/guests/{second_id}"), &admin, Some(json!({"trusted": true})))).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(send(&app, request(Method::GET, &status_path, &second_guest, None)).await.0, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn listening_guest_lyrics_are_queue_scoped() {
+    let e = scanned_env().await;
+    let app = hitori::api::router(e.state.clone());
+    let (_, _, bytes) = send(&app, auth_post("/api/auth/setup", json!({
+        "setupCode": TEST_SETUP_CODE, "username": "admin", "password": TEST_PASSWORD,
+    }), &[("X-Hitori-Auth-Mode", "bearer")])).await;
+    let admin = format!(
+        "Bearer {}",
+        serde_json::from_slice::<Value>(&bytes).unwrap()["token"].as_str().unwrap()
+    );
+    let request = |method, uri: &str, token: &str, body: Option<Value>| {
+        let mut req = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(header::AUTHORIZATION, token);
+        let body = if let Some(json) = body {
+            req = req.header(header::CONTENT_TYPE, "application/json");
+            Body::from(json.to_string())
+        } else {
+            Body::empty()
+        };
+        req.body(body).unwrap()
+    };
+    let parse = |bytes: Vec<u8>| serde_json::from_slice::<Value>(&bytes).unwrap();
+    let (lyrics_track, plain_track): (i64, i64) = {
+        let conn = e.state.db.lock().unwrap();
+        let lyrics = conn.query_row("SELECT id FROM tracks LIMIT 1", [], |r| r.get(0)).unwrap();
+        let plain = insert_track(
+            &conn, "No Lyrics.mp3", "No Lyrics", "Artist", "Album", 2024, "Pop", "mp3", 120.0, 1, 0,
+        );
+        (lyrics, plain)
+    };
+
+    let (_, _, bytes) = send(&app, request(Method::POST, "/api/listening/rooms", &admin, None)).await;
+    let created = parse(bytes);
+    let room_id = created["roomId"].as_str().unwrap().to_string();
+    let invite = created["inviteCode"].as_str().unwrap().to_string();
+    let host = format!("/api/listening/rooms/{room_id}");
+    let (_, grant) = call(&app, Method::POST, "/api/listening/join", Some(json!({
+        "inviteCode": invite, "displayName": "Guest",
+    }))).await;
+    let guest = format!("Bearer {}", grant["guestToken"].as_str().unwrap());
+    let lyrics_path = format!("/api/listening/guest/{room_id}/tracks/{lyrics_track}/lyrics");
+    let plain_path = format!("/api/listening/guest/{room_id}/tracks/{plain_track}/lyrics");
+
+    let publish = |track_id: i64| json!({
+        "queue": [track_id], "trackId": track_id, "queueIndex": 0, "positionSecs": 0.0, "playing": false,
+    });
+    assert_eq!(send(&app, request(Method::PUT, &format!("{host}/state"), &admin, Some(publish(lyrics_track)))).await.0, StatusCode::OK);
+    let (status, headers, bytes) = send(&app, request(Method::GET, &lyrics_path, &guest, None)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers[header::CACHE_CONTROL], "private, no-store");
+    assert!(headers[header::CONTENT_TYPE].to_str().unwrap().starts_with("application/json"));
+    let lyrics = parse(bytes);
+    assert!(lyrics["synced"].is_string());
+    assert!(lyrics["plain"].is_string());
+    assert_eq!(lyrics["source"], "sidecar");
+    assert_eq!(call(&app, Method::GET, &lyrics_path, None).await.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(send(&app, request(Method::GET, &plain_path, &guest, None)).await.0, StatusCode::NOT_FOUND);
+
+    assert_eq!(send(&app, request(Method::PUT, &format!("{host}/state"), &admin, Some(publish(plain_track)))).await.0, StatusCode::OK);
+    assert_eq!(send(&app, request(Method::GET, &plain_path, &guest, None)).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(send(&app, request(Method::GET, &lyrics_path, &guest, None)).await.0, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn cookie_pairing_token_bypasses_session_only_for_extension_cookie_writes() {
+    let e = scanned_env().await;
+    let app = hitori::api::router(e.state.clone());
+    let (status, headers, _) = send(&app, auth_post("/api/auth/setup", json!({
+        "setupCode": TEST_SETUP_CODE, "username": "admin", "password": TEST_PASSWORD,
+    }), &[("Origin", "https://music.example")])).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let cookie = headers[header::SET_COOKIE].to_str().unwrap().split(';').next().unwrap().to_string();
+
+    let status_req = Request::builder()
+        .uri("/api/downloads/cookies")
+        .header(header::COOKIE, &cookie)
+        .body(Body::empty())
+        .unwrap();
+    let (status, _, bytes) = send(&app, status_req).await;
+    assert_eq!(status, StatusCode::OK);
+    let pairing = serde_json::from_slice::<Value>(&bytes).unwrap()["pairingToken"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let netscape = "# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t1900000000\tSID\tabc\n";
+    let write = |method: Method, path: &str, token: Option<&str>, cookie: Option<&str>, csrf: bool, body: Value| {
+        let mut req = Request::builder()
+            .method(method)
+            .uri(path)
+            .header(header::CONTENT_TYPE, "application/json");
+        if let Some(token) = token {
+            req = req.header("x-hitori-cookie-token", token);
+        }
+        if let Some(cookie) = cookie {
+            req = req.header(header::COOKIE, cookie);
+        }
+        if csrf {
+            req = req.header("x-hitori-csrf", "1");
+        }
+        req.body(Body::from(body.to_string())).unwrap()
+    };
+
+    // Extension-style requests: no session cookie, no CSRF, pairing token only.
+    let (status, headers, _) = send(&app, write(
+        Method::PUT,
+        "/api/downloads/cookies",
+        Some(&pairing),
+        None,
+        false,
+        json!({ "content": netscape }),
+    )).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers[header::CACHE_CONTROL], "private, no-store");
+    let (status, headers, _) = send(&app, write(
+        Method::PUT,
+        "/api/downloads/spotify-cookies",
+        Some(&pairing),
+        None,
+        false,
+        json!({ "cookies": [{ "name": "sp_dc", "value": "value", "domain": "spotify.com" }] }),
+    )).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers[header::CACHE_CONTROL], "private, no-store");
+
+    // Invalid token reaches the handler and is rejected; missing token stays session-gated.
+    assert_eq!(
+        send(&app, write(Method::PUT, "/api/downloads/cookies", Some("invalid"), None, false, json!({ "content": netscape }))).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        send(&app, write(Method::PUT, "/api/downloads/cookies", None, None, false, json!({ "content": netscape }))).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    // Pairing token is not an auth bypass on other routes.
+    assert_eq!(
+        send(&app, write(Method::PUT, "/api/settings", Some(&pairing), None, false, json!({}))).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+
+    // Normal session writes still require the CSRF header. The cookie write is rejected before
+    // the pairing-token check; a regular settings write succeeds only with CSRF.
+    assert_eq!(
+        send(&app, write(Method::PUT, "/api/downloads/cookies", None, Some(&cookie), false, json!({ "content": netscape }))).await.0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        send(&app, write(Method::PUT, "/api/downloads/cookies", None, Some(&cookie), true, json!({ "content": netscape }))).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        send(&app, write(Method::PUT, "/api/settings", None, Some(&cookie), false, json!({}))).await.0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        send(&app, write(Method::PUT, "/api/settings", None, Some(&cookie), true, json!({}))).await.0,
+        StatusCode::OK
+    );
+
+    // Pairing-only DELETE is covered by the same narrow bypass.
+    assert_eq!(
+        send(&app, write(Method::DELETE, "/api/downloads/spotify-cookies", Some(&pairing), None, false, json!({}))).await.0,
+        StatusCode::OK
+    );
 }

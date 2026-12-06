@@ -158,7 +158,10 @@
 				<tr
 					class:active={player.current?.id === track.id}
 					class:selected={selected.includes(track.id)}
-					ondblclick={() => onplay(track, index)}
+					ondblclick={(event) => {
+						if (event.target instanceof Element && event.target.closest('button, input, a')) return;
+						onplay(track, index);
+					}}
 					oncontextmenu={(event) => onmenu(event, track)}
 				>
 					{#if selectable}

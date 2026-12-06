@@ -17,6 +17,7 @@
 		type Track
 	} from '$lib/stores/api';
 	import { libraryStore } from '$lib/stores/library.svelte';
+	import { player } from '$lib/stores/player.svelte';
 	import { settingsStore } from '$lib/stores/settings.svelte';
 	import { toast } from '$lib/stores/toast.svelte';
 	import { ui } from '$lib/stores/ui.svelte';
@@ -350,6 +351,11 @@
 			if (result.movedTo) bits.push(`moved to ${result.movedTo}`);
 			toast.success(bits.length ? `Match applied: ${bits.join(', ')}` : 'Match applied');
 			for (const warning of result.warnings) toast.push(warning);
+			if (result.track) {
+				player.updateTrackMetadata(result.track, {
+					refreshLyrics: Boolean(result.lyricsFound || fetchLyrics)
+				});
+			}
 			ui.notifyDataChanged();
 			await libraryStore.refreshStatus();
 			onclose();

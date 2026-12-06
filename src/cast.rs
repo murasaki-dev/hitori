@@ -223,47 +223,87 @@ pub async fn status(
     Ok(Json(v))
 }
 
-pub async fn play(
-    State(app): State<AppState>,
-    headers: HeaderMap,
-    Json(b): Json<Value>,
-) -> ApiResult<Json<Value>> {
-    let id = receiver_id(&b)?;
-    let track_id = b
+fn signed_media(
+    app: &AppState,
+    auth: &crate::auth::Auth,
+    headers: &HeaderMap,
+    body: &Value,
+) -> ApiResult<Value> {
+    let track_id = body
         .get("trackId")
-        .and_then(|t| t.as_i64())
-        .ok_or_else(|| ApiError::bad_request("trackId is required"))?;
-    let base = resolve_base_url(&app, &headers)?;
-    let (title, artist, album, duration, format, art): (String, String, String, f64, String, Option<String>) = {
+        .and_then(Value::as_i64)
+        .filter(|id| *id > 0)
+        .ok_or_else(|| ApiError::bad_request("Positive trackId is required"))?;
+    let base = resolve_base_url(app, headers)?;
+    let track = {
         let conn = app.db.lock().unwrap();
-        let t = crate::models::get_track(&conn, track_id)?;
-        (
-            t["title"].as_str().unwrap_or("").into(),
-            t["artist"].as_str().unwrap_or("").into(),
-            t["album"].as_str().unwrap_or("").into(),
-            t["durationSecs"].as_f64().unwrap_or(0.0),
-            t["format"].as_str().unwrap_or("").into(),
-            t["artworkUrl"].as_str().map(String::from),
-        )
+        crate::models::get_track(&conn, track_id)?
     };
-    let transcode = !browser_native(&format);
-    let url = if transcode {
-        format!("{base}/api/tracks/{track_id}/stream?transcode=mp3")
+    let format = track["format"].as_str().unwrap_or("");
+    let transcode = !browser_native(format);
+    let path = format!("/api/tracks/{track_id}/stream");
+    let token = auth.cast_token(&path);
+    let mut url = format!("{base}{path}?castToken={token}");
+    if transcode {
+        url.push_str("&transcode=mp3");
+    }
+    let content_type = if transcode {
+        "audio/mpeg"
     } else {
-        format!("{base}/api/tracks/{track_id}/stream")
+        mime_for(format).split(';').next().unwrap_or("audio/mpeg")
     };
-    let content_type = if transcode { "audio/mpeg" } else { mime_for(&format).split(';').next().unwrap_or("audio/mpeg") };
+    let artwork_url = track["artworkUrl"].as_str().map(|path| {
+        let token = auth.cast_token(path);
+        format!("{base}{path}?castToken={token}")
+    });
+    Ok(json!({
+        "trackId": track_id,
+        "url": url,
+        "contentType": content_type,
+        "artworkUrl": artwork_url,
+        "title": track["title"].as_str().unwrap_or(""),
+        "artist": track["artist"].as_str().unwrap_or(""),
+        "album": track["album"].as_str().unwrap_or(""),
+        "durationSecs": if transcode { Value::Null } else { track["durationSecs"].clone() }
+    }))
+}
+
+/// Prepare one receiver-readable stream without discovering or contacting a receiver.
+pub(crate) async fn media(
+    State(app): State<AppState>,
+    axum::Extension(auth): axum::Extension<crate::auth::Auth>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> ApiResult<([(header::HeaderName, &'static str); 1], Json<Value>)> {
+    let media = signed_media(&app, &auth, &headers, &body)?;
+    Ok(([(header::CACHE_CONTROL, "private, no-store")], Json(media)))
+}
+
+pub(crate) async fn play(
+    State(app): State<AppState>,
+    axum::Extension(auth): axum::Extension<crate::auth::Auth>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> ApiResult<Json<Value>> {
+    let id = receiver_id(&body)?;
+    let media = signed_media(&app, &auth, &headers, &body)?;
     let req = json!({
-        "command": "play", "receiver": id, "url": url, "content_type": content_type,
-        "title": title, "artist": artist, "album": album,
-        "thumb": art.map(|a| format!("{base}{a}")),
-        "duration": if transcode { Value::Null } else { json!(duration) },
-        "position": b.get("position").and_then(|p| p.as_f64()).unwrap_or(0.0),
-        "paused": b.get("paused").and_then(|p| p.as_bool()).unwrap_or(false),
+        "command": "play", "receiver": id, "url": media["url"],
+        "content_type": media["contentType"], "title": media["title"],
+        "artist": media["artist"], "album": media["album"],
+        "thumb": media["artworkUrl"], "duration": media["durationSecs"],
+        "position": body.get("position").and_then(Value::as_f64).unwrap_or(0.0),
+        "paused": body.get("paused").and_then(Value::as_bool).unwrap_or(false),
     });
     app.cast.request(&app.cfg, req, 30).await?;
-    Ok(Json(json!({ "accepted": true, "trackId": track_id, "url": url, "contentType": content_type })))
+    Ok(Json(json!({
+        "accepted": true,
+        "trackId": media["trackId"],
+        "url": media["url"],
+        "contentType": media["contentType"],
+    })))
 }
+
 
 pub async fn command(State(app): State<AppState>, Json(b): Json<Value>) -> ApiResult<Json<Value>> {
     let id = receiver_id(&b)?;

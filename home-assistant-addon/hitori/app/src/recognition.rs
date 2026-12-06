@@ -672,16 +672,13 @@ pub async fn search_musicbrainz(app: &AppState, query: &str) -> Result<Vec<Recog
     if query.trim().is_empty() {
         return Ok(Vec::new());
     }
-    app.limiter.wait().await;
     let url = reqwest::Url::parse_with_params(
         "https://musicbrainz.org/ws/2/recording/?fmt=json&limit=8",
         &[("query", query)],
     )
     .map_err(|e| e.to_string())?;
     let resp = app
-        .http
-        .get(url)
-        .send()
+        .musicbrainz_get(url)
         .await
         .map_err(|e| format!("MusicBrainz request failed: {e}"))?;
     if !resp.status().is_success() {
@@ -831,14 +828,11 @@ pub async fn search_deezer(app: &AppState, query: &str) -> Result<Vec<Recognitio
 }
 
 async fn lookup_musicbrainz_recording(app: &AppState, mbid: &str) -> Result<Vec<RecognitionCandidate>, String> {
-    app.limiter.wait().await;
     let url = format!(
         "https://musicbrainz.org/ws/2/recording/{mbid}?fmt=json&inc=artist-credits+releases+media+tags"
     );
     let resp = app
-        .http
-        .get(&url)
-        .send()
+        .musicbrainz_get(&url)
         .await
         .map_err(|e| format!("MusicBrainz lookup failed: {e}"))?;
     if resp.status() == reqwest::StatusCode::NOT_FOUND {
@@ -855,16 +849,13 @@ async fn lookup_musicbrainz_recording(app: &AppState, mbid: &str) -> Result<Vec<
 }
 
 async fn lookup_musicbrainz_track(app: &AppState, track_mbid: &str) -> Result<Vec<RecognitionCandidate>, String> {
-    app.limiter.wait().await;
     let url = reqwest::Url::parse_with_params(
         "https://musicbrainz.org/ws/2/recording/?fmt=json&limit=5",
         &[("query", format!("tid:{track_mbid}"))],
     )
     .map_err(|e| e.to_string())?;
     let resp = app
-        .http
-        .get(url)
-        .send()
+        .musicbrainz_get(url)
         .await
         .map_err(|e| format!("MusicBrainz track lookup failed: {e}"))?;
     if !resp.status().is_success() {
@@ -878,14 +869,11 @@ async fn lookup_musicbrainz_track(app: &AppState, track_mbid: &str) -> Result<Ve
 }
 
 async fn lookup_musicbrainz_release(app: &AppState, release_mbid: &str) -> Result<Vec<RecognitionCandidate>, String> {
-    app.limiter.wait().await;
     let url = format!(
         "https://musicbrainz.org/ws/2/release/{release_mbid}?fmt=json&inc=recordings+artist-credits+media+tags"
     );
     let resp = app
-        .http
-        .get(&url)
-        .send()
+        .musicbrainz_get(&url)
         .await
         .map_err(|e| format!("MusicBrainz release lookup failed: {e}"))?;
     if resp.status() == reqwest::StatusCode::NOT_FOUND {

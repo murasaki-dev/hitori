@@ -69,6 +69,8 @@
 	let searchError = $state('');
 	let searchingSources = $state<string[]>([]);
 	let searchToken = 0;
+	let pendingTrackLink = '';
+	let trackLookup = $state<'youtube' | 'spotify' | 'soundcloud' | null>(null);
 	let mobileTab = $state<MobileTab>('search');
 	let downloading = $state<string[]>([]);
 	let playlistUrl = $state('');
@@ -107,9 +109,10 @@
 	const spotdlReady = $derived(Boolean(tools?.spotdl.available) && providerEnabled('spotdl'));
 	const canSearch = $derived(obscuraReady && !toolsLoading);
 	const filteredResults = $derived(
-		source === 'all' ? results : results.filter((result) => result.source === source)
+		trackLookup || source === 'all' ? results : results.filter((result) => result.source === source)
 	);
-	const resultNoun = $derived(searchType === 'playlists' ? 'playlist' : 'track');
+	const resultNoun = $derived(!trackLookup && searchType === 'playlists' ? 'playlist' : 'track');
+	const canSubmitSearch = $derived(canSearch || !!trackLinkSource(query.trim(), true) || !!providerUrl(query.trim()));
 	const previewTracks = $derived(preview?.tracks ?? []);
 	const visiblePreviewTracks = $derived.by(() => {
 		const needle = previewFilter.trim().toLowerCase();
@@ -172,7 +175,11 @@
 		previewAudio = audio;
 	});
 
-	onDestroy(() => stopPreview());
+	onDestroy(() => {
+		searchToken += 1;
+		previewToken += 1;
+		stopPreview();
+	});
 
 	let playerPlayingBefore = false;
 	let radioPlayingBefore = false;
@@ -198,7 +205,7 @@
 	});
 
 	$effect(() => {
-		if (deepLinkApplied || !deepLinkQuery || toolsLoading || !obscuraReady) return;
+		if (deepLinkApplied || !deepLinkQuery || (!providerUrl(deepLinkQuery) && !trackLinkSource(deepLinkQuery, true) && !canSearch)) return;
 		deepLinkApplied = true;
 		if (query.trim() && query.trim() !== deepLinkQuery) return;
 		query = deepLinkQuery;
@@ -305,37 +312,128 @@
 		return '';
 	}
 
+	function providerUrl(value: string): URL | null {
+		if (!/^https?:\/\//i.test(value) || /\s/.test(value)) return null;
+		const url = URL.canParse(value) ? new URL(value) : null;
+		return url && !url.username && !url.password ? url : null;
+	}
+
+	function trackLinkSource(value: string, allowShort = false): 'youtube' | 'spotify' | 'soundcloud' | null {
+		if (/^spotify:track:[A-Za-z0-9]{16,32}$/.test(value)) return 'spotify';
+		const schemeless = /^(?:(?:www\.|m\.|music\.)?youtube\.com|youtu\.be|(?:open|play)\.spotify\.com|spotify\.(?:app\.)?link|(?:www\.|m\.|on\.)?soundcloud\.com)\//i.test(value);
+		const url = providerUrl(schemeless ? 'https://' + value : value);
+		if (!url || url.port) return null;
+		const host = url.hostname;
+		const path = url.pathname.replace(/\/$/, '');
+		// A short share URL may point to a collection. Resolve it only on explicit submission.
+		if (allowShort && /^\/[A-Za-z0-9_-]{1,128}$/.test(path)) {
+			if (host === 'spotify.link' || host === 'spotify.app.link') return 'spotify';
+			if (host === 'on.soundcloud.com') return 'soundcloud';
+		}
+		if (['youtube.com', 'www.youtube.com', 'm.youtube.com', 'music.youtube.com', 'youtu.be'].includes(host)) {
+			const id = host === 'youtu.be' ? path.slice(1) :
+				path === '/watch' ? url.searchParams.get('v') : path.match(/^\/(?:shorts|live|embed)\/([^/]+)$/)?.[1];
+			return id && /^[A-Za-z0-9_-]{11}$/.test(id) ? 'youtube' : null;
+		}
+		if (['open.spotify.com', 'play.spotify.com'].includes(host) && /^\/(?:intl-[a-z-]+\/)?track\/[A-Za-z0-9]{16,32}$/.test(path)) {
+			return 'spotify';
+		}
+		if (['soundcloud.com', 'www.soundcloud.com', 'm.soundcloud.com'].includes(host) &&
+			/^\/[^/]+\/[^/]+(?:\/s-[A-Za-z0-9_-]+)?$/i.test(path) &&
+			!/^\/[^/]+\/(?:sets|likes|tracks|albums|reposts|comments|spotlight|popular-tracks|followers|following)(?:\/|$)/i.test(path) &&
+			!/^\/(?:discover|search|charts|you|pages|upload|stations|settings|stream|people|terms-of-use)\//i.test(path)) {
+			return 'soundcloud';
+		}
+		return null;
+	}
+
 	function isPlaylistUrl(value: string): boolean {
-		const trimmed = value.trim();
-		if (!trimmed) return false;
+		const url = providerUrl(value);
+		if (!url) return false;
+		const host = url.hostname;
 		return (
-			/[?&]list=/.test(trimmed) ||
-			/youtube\.com\/playlist/i.test(trimmed) ||
-			/spotify\.com\/playlist\//i.test(trimmed) ||
-			/soundcloud\.com\/[^/?#]+\/sets\/[^/?#]+/i.test(trimmed)
+			(['youtube.com', 'www.youtube.com', 'm.youtube.com', 'music.youtube.com', 'youtu.be'].includes(host) &&
+				(url.pathname === '/playlist' || !!url.searchParams.get('list'))) ||
+			(['open.spotify.com', 'play.spotify.com'].includes(host) && /^\/(?:intl-[a-z-]+\/)?playlist\//.test(url.pathname)) ||
+			(['soundcloud.com', 'www.soundcloud.com', 'm.soundcloud.com'].includes(host) && /^\/[^/]+\/sets\/[^/]+/.test(url.pathname))
 		);
+	}
+
+	function editSearch(value: string) {
+		deepLinkApplied = true;
+		if (pendingTrackLink && pendingTrackLink !== value.trim()) {
+			searchToken += 1;
+			pendingTrackLink = '';
+			searching = false;
+			searched = false;
+			trackLookup = null;
+		}
+	}
+
+	function clearSearch() {
+		deepLinkApplied = true;
+		query = '';
+		searchToken += 1;
+		pendingTrackLink = '';
+		searching = false;
+		searched = false;
+		trackLookup = null;
+		results = [];
+		warnings = [];
+		warningsDismissed = false;
+		searchError = '';
+		closePreview();
+	}
+
+	function pasteSearch(event: ClipboardEvent) {
+		const input = event.currentTarget as HTMLInputElement;
+		const q = event.clipboardData?.getData('text/plain').trim();
+		if (!q || !trackLinkSource(q)) return;
+		if (input.value && (input.selectionStart !== 0 || input.selectionEnd !== input.value.length)) return;
+		event.preventDefault();
+		editSearch(q);
+		query = q;
+		void submitSearch();
 	}
 
 	async function submitSearch() {
 		const q = query.trim();
 		if (!q) {
+			clearSearch();
 			searchError =
 				searchType === 'playlists'
-					? 'Enter a playlist name or paste a YouTube, Spotify, or SoundCloud playlist link.'
-					: 'Enter a song, artist, album, or track title.';
+					? 'Enter a playlist name or paste a YouTube, Spotify, or SoundCloud link.'
+					: 'Enter a song, artist, or album, or paste a track link.';
 			return;
 		}
-		if (isPlaylistUrl(q)) {
+		const provider = trackLinkSource(q, true);
+		if (!provider && isPlaylistUrl(q)) {
 			searchError = '';
-			playlistUrl = q;
 			await loadPlaylistPreview(q);
 			return;
 		}
-		if (!canSearch) return;
+		if (!provider && providerUrl(q)) {
+			searchToken += 1;
+			pendingTrackLink = '';
+			searching = false;
+			trackLookup = null;
+			closePreview();
+			results = [];
+			warnings = [];
+			searchError = 'Paste a track or playlist link from YouTube, Spotify, or SoundCloud.';
+			return;
+		}
+		if ((!provider && !canSearch) || pendingTrackLink === q) return;
 		const token = ++searchToken;
+		pendingTrackLink = provider ? q : '';
 		const selectedSources: ('youtube' | 'spotify' | 'soundcloud')[] =
 			source === 'all' ? ['youtube', 'spotify', 'soundcloud'] : [source];
 		closePreview();
+		trackLookup = provider;
+		if (trackLookup) {
+			mobileTab = 'search';
+			results = [];
+		}
 		searching = true;
 		searchError = '';
 		searchingSources = selectedSources;
@@ -344,9 +442,9 @@
 		warningsDismissed = false;
 		try {
 			const response = await api.webSearch({
-				q,
-				sources: selectedSources,
-				type: searchType === 'playlists' ? 'playlists' : undefined
+				q: provider && !providerUrl(q) && !q.startsWith('spotify:track:') ? 'https://' + q : q,
+				sources: provider ? undefined : selectedSources,
+				type: !provider && searchType === 'playlists' ? 'playlists' : undefined
 			});
 			if (token !== searchToken) return;
 			results = response.results;
@@ -356,14 +454,21 @@
 			if (token !== searchToken) return;
 			results = [];
 			warnings = [];
-			searchError = caught instanceof Error ? caught.message : 'Web search failed';
+			searchError = caught instanceof Error ? caught.message : provider ? 'Could not look up this track link' : 'Web search failed';
 		} finally {
-			if (token === searchToken) searching = false;
+			if (token === searchToken) {
+				pendingTrackLink = '';
+				searching = false;
+			}
 		}
 	}
 
 	function selectSearchType(next: SearchType) {
 		if (next === searchType) return;
+		searchToken += 1;
+		pendingTrackLink = '';
+		searching = false;
+		trackLookup = null;
 		searchType = next;
 		results = [];
 		searched = false;
@@ -508,8 +613,12 @@
 	async function loadPlaylistPreview(url: string) {
 		const trimmed = url.trim();
 		if (!trimmed) return;
+		searchToken += 1;
+		pendingTrackLink = '';
+		searching = false;
 		stopPreview();
 		const token = ++previewToken;
+		mobileTab = 'search';
 		previewOpen = true;
 		previewLoading = true;
 		previewError = '';
@@ -882,20 +991,21 @@
 		<input
 			data-search-input
 			type="search"
+			onpaste={pasteSearch}
+			oninput={(event) => editSearch(event.currentTarget.value)}
 			bind:value={query}
 			onkeydown={(event) => {
-				if (event.key === 'Enter') void submitSearch();
+				if (event.key === 'Enter' && !event.isComposing) void submitSearch();
 			}}
-			maxlength="160"
 			placeholder={searchType === 'playlists'
-				? 'Search YouTube, Spotify, or SoundCloud playlists, or paste a playlist link...'
-				: 'Search songs, artists, or albums on YouTube, Spotify, and SoundCloud...'}
+				? 'Search playlists or paste a track or playlist link...'
+				: 'Search songs, artists, or albums, or paste a track link...'}
 			aria-label={searchType === 'playlists'
 				? 'Search YouTube, Spotify, and SoundCloud playlists'
 				: 'Search YouTube, Spotify, and SoundCloud'}
 		/>
 		{#if query}
-			<button class="searchclear" type="button" aria-label="Clear search" onclick={() => (query = '')}>
+			<button class="searchclear" type="button" aria-label="Clear search" onclick={clearSearch}>
 				<X size={14} />
 			</button>
 		{/if}
@@ -904,8 +1014,8 @@
 		class="filled discover-searchbtn"
 		type="button"
 		onclick={submitSearch}
-		disabled={searching || !canSearch}
-		title={!canSearch ? 'Obscura is unavailable or disabled in Providers' : 'Search via Obscura'}
+		disabled={searching || !canSubmitSearch}
+		title={!canSubmitSearch ? 'Obscura is unavailable or disabled in Providers' : undefined}
 	>
 		{#if searching}<Loader2 size={14} class="spin" />{:else}<Search size={14} />{/if}
 		{searching ? 'Searching…' : 'Search'}
@@ -1283,20 +1393,25 @@
 			<div class="notice" role="alert" style="margin-bottom:12px">
 				<AlertTriangle size={15} />
 				<span>{searchError}</span>
+				{#if trackLookup && trackLinkSource(query.trim(), true)}
+					<button class="textbtn" type="button" onclick={submitSearch}>Retry</button>
+				{/if}
 			</div>
 		{/if}
 
 		{#if searching}
-			<div class="discover-helper">
+			<div class="discover-helper" role="status">
 				<Loader2 size={13} class="spin" />
-				{#if searchingSources.includes('spotify') || searchingSources.includes('soundcloud')}
+				{#if trackLookup}
+					Finding track on {sourceLabel(trackLookup)}…
+				{:else if searchingSources.includes('spotify') || searchingSources.includes('soundcloud')}
 					Querying Obscura headless browser — Spotify and SoundCloud results can take a few seconds…
 				{:else}
 					Querying Obscura headless browser…
 				{/if}
 			</div>
 			<div class="searchresults">
-				{#each [0, 1, 2, 3] as index (index)}
+				{#each (trackLookup ? [0] : [0, 1, 2, 3]) as index (index)}
 					<div class="searchresult skeleton">
 						<div class="resultskeletonthumb"></div>
 						<div class="resultskeletonlines"><span></span><span></span><span></span></div>
@@ -1305,7 +1420,7 @@
 			</div>
 		{:else if filteredResults.length}
 			<div class="resultsheading">
-				<h2>Results</h2>
+				<h2>{trackLookup ? 'Track from link' : 'Results'}</h2>
 				<span class="muted">
 					{filteredResults.length} {resultNoun}{filteredResults.length === 1 ? '' : 's'}
 				</span>
@@ -1439,7 +1554,7 @@
 			<div class="emptystate">
 				<Compass size={24} />
 				<strong>No matching {resultNoun}s found</strong>
-				<span>Simplify the query or switch source filter chips.</span>
+				<span>{trackLookup ? 'Check that the link opens a track and try again.' : 'Simplify the query or switch source filter chips.'}</span>
 			</div>
 		{:else}
 			<div class="emptystate discover-empty">
@@ -1512,7 +1627,7 @@
 							Cancel queued ({queuedDownloads})
 						</button>
 					{/if}
-					{#if downloadsStore.hasFinished}
+					{#if downloadsStore.completedJobs.length}
 						<button class="textbtn" type="button" onclick={clearFinished}>Clear finished</button>
 					{/if}
 				</div>

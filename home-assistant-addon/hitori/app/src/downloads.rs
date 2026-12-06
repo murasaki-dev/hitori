@@ -49,7 +49,7 @@ pub fn validate_youtube_url(raw: &str) -> Option<String> {
                 url.query_pairs()
                     .find(|(k, _)| k == "v")
                     .map(|(_, v)| v.into_owned())?
-            } else if let Some(rest) = url.path().strip_prefix("/shorts/") {
+            } else if let Some(rest) = url.path().strip_prefix("/shorts/").or_else(|| url.path().strip_prefix("/live/")).or_else(|| url.path().strip_prefix("/embed/")) {
                 rest.split('/').next()?.to_string()
             } else {
                 return None;
@@ -315,7 +315,7 @@ fn entry_artist(raw: Option<&str>) -> String {
 }
 
 /// Extract the JSON payload of `<script id="__NEXT_DATA__" …>…</script>`.
-fn extract_next_data_script(html: &str) -> Option<&str> {
+pub(crate) fn extract_next_data_script(html: &str) -> Option<&str> {
     let marker = "id=\"__NEXT_DATA__\"";
     let id_pos = html.find(marker)?;
     let after_marker = &html[id_pos + marker.len()..];
@@ -2977,23 +2977,43 @@ async fn run_ytdlp_process(app: &AppState, staging: &Path, ctx: &JobRunContext) 
 
     if !output.status.success() {
         let err = String::from_utf8_lossy(&output.stderr);
-        let tail = err
-            .lines()
-            .rev()
-            .filter(|l| !l.trim().is_empty())
-            .take(3)
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-            .collect::<Vec<_>>()
-            .join(" | ");
-        return Err(if tail.is_empty() {
-            format!("yt-dlp exited with {}", output.status)
-        } else {
-            format!("yt-dlp error: {tail}")
-        });
+        return Err(ytdlp_error_message(&err, output.status));
     }
     Ok(())
+}
+
+const YOUTUBE_COOKIE_ERROR: &str =
+    "YouTube cookies expired or invalid. Re-sync them from the Hitori Cookie Sync extension.";
+
+/// Map yt-dlp failures to actionable messages. Cookie/auth failures keep the concise public
+/// message while the raw tail is retained in logs for diagnosis.
+fn ytdlp_error_message<T: std::fmt::Display>(stderr: &str, status: T) -> String {
+    let tail = stderr
+        .lines()
+        .rev()
+        .filter(|line| !line.trim().is_empty())
+        .take(3)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect::<Vec<_>>()
+        .join(" | ");
+    let lower = stderr.to_ascii_lowercase();
+    let cookie_failure = lower.contains("cookies are no longer valid")
+        || lower.contains("sign in to confirm you")
+        || (lower.contains("cookie")
+            && (lower.contains("expired")
+                || lower.contains("invalid")
+                || lower.contains("rotated")));
+    if cookie_failure {
+        tracing::warn!("yt-dlp cookie/auth failure ({status}): {tail}");
+        return YOUTUBE_COOKIE_ERROR.to_string();
+    }
+    if tail.is_empty() {
+        format!("yt-dlp exited with {status}")
+    } else {
+        format!("yt-dlp error: {tail}")
+    }
 }
 
 /// spotDL 4.x can exit with status 0 even when a per-track download fails, so
@@ -3221,11 +3241,30 @@ mod tests {
         ensure_pairing_token, extract_next_data_script, parse_playlist_url,
         parse_soundcloud_playlist_json, parse_spotify_embed_entity, parse_youtube_playlist_json,
         spotdl_output_error, validate_netscape_cookies, validate_soundcloud_track_url,
-        PlaylistSource, MAX_PLAYLIST_TRACKS,
+        ytdlp_error_message, PlaylistSource, MAX_PLAYLIST_TRACKS, YOUTUBE_COOKIE_ERROR,
     };
     use serde_json::{json, Value};
 
     const NETSCAPE_LINE: &str = ".youtube.com\tTRUE\t/\tTRUE\t1893456000\tSID\tabc123";
+
+    #[test]
+    fn ytdlp_cookie_failures_map_to_actionable_message() {
+        for stderr in [
+            "ERROR: cookies are no longer valid\n",
+            "ERROR: [youtube] abc: Sign in to confirm you're not a bot. Use --cookies for authentication.\n",
+            "ERROR: YouTube said cookie has expired; rotate it\n",
+        ] {
+            assert_eq!(
+                ytdlp_error_message(stderr, "exit status: 1"),
+                YOUTUBE_COOKIE_ERROR
+            );
+        }
+        let network = ytdlp_error_message("ERROR: unable to download: network unreachable\n", "exit status: 1");
+        assert_eq!(network, "yt-dlp error: ERROR: unable to download: network unreachable");
+        // SABR-only/other diagnostics stay visible when they are the actual fatal tail.
+        let sabr = ytdlp_error_message("WARNING: [youtube] SABR streaming unavailable\nERROR: unable to download\n", "exit status: 1");
+        assert!(sabr.contains("SABR streaming unavailable"));
+    }
 
     #[test]
     fn pairing_token_is_generated_once() {
