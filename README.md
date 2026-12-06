@@ -16,7 +16,7 @@ Self-hosted music player built with Rust (Axum + SQLite) and SvelteKit, designed
 ### 1. Clone the repository
 
 ```bash
-git clone http://192.168.0.199:3000/homelab/hitori.git
+git clone https://github.com/murasaki-dev/hitori.git
 cd hitori
 ```
 
@@ -128,7 +128,7 @@ Requires **Docker Desktop for Windows** (WSL 2 backend recommended).
 ### 1. Clone and build in PowerShell
 
 ```powershell
-git clone http://192.168.0.199:3000/homelab/hitori.git
+git clone https://github.com/murasaki-dev/hitori.git
 cd hitori
 docker build -t hitori:latest .\home-assistant-addon\hitori
 ```
