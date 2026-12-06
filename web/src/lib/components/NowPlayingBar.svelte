@@ -1167,7 +1167,7 @@
 											onclick={() => void player.selectLyricsVariant(variant.id)}
 										>
 											{variant.label}
-											{#if variant.kind === 'romaji' && player.romajiLoading && player.activeLyricsVariant?.id === variant.id}
+											{#if ((variant.kind === 'romaji' && player.romajiLoading) || (variant.kind === 'english' && player.englishLoading)) && player.activeLyricsVariant?.id === variant.id}
 												<span class="romajispin" aria-hidden="true"></span>
 											{/if}
 										</button>
@@ -1178,6 +1178,8 @@
 								<div class="loadingline">Loading lyrics…</div>
 							{:else if player.romajiLoading && player.activeLyricsVariant?.kind === 'romaji'}
 								<div class="loadingline">Generating Romaji…</div>
+							{:else if player.englishLoading && player.activeLyricsVariant?.kind === 'english'}
+								<div class="loadingline">Translating to English…</div>
 							{:else if player.lyricsLines.length}
 								<div
 									class="lyricslist"

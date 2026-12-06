@@ -3079,6 +3079,7 @@ async fn run_spotdl_process(app: &AppState, staging: &Path, ctx: &JobRunContext)
     let mut cmd = tokio::process::Command::new(&app.cfg.spotdl_bin);
     cmd.arg("download")
         .arg(&ctx.canonical_url)
+        .args(["--audio", "youtube-music", "youtube", "soundcloud", "bandcamp"])
         .arg("--output")
         .arg(&out_tpl)
         .arg("--format")

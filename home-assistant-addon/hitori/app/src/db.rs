@@ -170,6 +170,14 @@ CREATE TABLE IF NOT EXISTS track_audio_features (
     moods       TEXT NOT NULL DEFAULT '[]',
     analyzed_at INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS lyrics_translations (
+    track_id    INTEGER NOT NULL REFERENCES tracks(id) ON DELETE CASCADE,
+    source_hash TEXT NOT NULL,
+    target_lang TEXT NOT NULL,
+    text        TEXT NOT NULL,
+    created_at  INTEGER NOT NULL,
+    PRIMARY KEY (track_id, source_hash, target_lang)
+);
 "#;
 
 fn configure(conn: &Connection) -> rusqlite::Result<()> {

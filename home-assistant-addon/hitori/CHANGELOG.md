@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.5
+
+- Expand `spotdl` Spotify download audio providers to `--audio youtube-music youtube soundcloud bandcamp` (keeping strict match filtering enabled) so tracks missing from YouTube Music can still be found on YouTube, SoundCloud, or Bandcamp.
+- Add automatic **English** lyrics translation tab alongside **Original** and **Romaji** for foreign-language songs, preserving synced LRC timestamps and caching translations in SQLite.
+
 ## 0.3.4
 
 - Move embedded PostgreSQL and AudioMuse-AI to dedicated internal loopback ports (`5439` and `8109`), automatically clean up stale `postmaster.pid` lockfiles, and wait cleanly for `pg_isready` so Postgres starts reliably across restarts.

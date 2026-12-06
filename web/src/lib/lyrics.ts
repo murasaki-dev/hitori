@@ -3,7 +3,7 @@
 // separators. This module detects those bundles and exposes one variant per
 // language so the Now Playing panel can offer tabs.
 
-export type LyricsVariantKind = 'synced' | 'plain' | 'romaji';
+export type LyricsVariantKind = 'synced' | 'plain' | 'romaji' | 'english';
 
 export interface LyricsVariant {
 	id: string;
@@ -23,6 +23,16 @@ const TIMESTAMP_PREFIX = /^((?:\s*\[\d{1,3}:\d{2}(?:[.:]\d{1,3})?\])+)(.*)$/;
 const KANA = /[\u3040-\u30ff\u31f0-\u31ff]/;
 const KANJI = /[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]/;
 const HANGUL = /[\u1100-\u11ff\u3130-\u318f\uac00-\ud7af]/;
+const NON_LATIN_SCRIPT =
+	/[\u0370-\u03ff\u0400-\u052f\u0590-\u06ff\u0900-\u097f\u0e00-\u0e7f\u1100-\u11ff\u3040-\u30ff\u3130-\u318f\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af]/;
+const ACCENTED_LATIN = /[áàâäãåéèêëíìîïóòôöõúùûüñçßøæœýÿčćđšžłńśźżğışİ]/i;
+const ENGLISH_STOPWORDS = new Set([
+	'the', 'and', 'you', 'that', 'was', 'for', 'are', 'with', 'his', 'they', 'this', 'have', 'from',
+	'not', 'but', 'what', 'all', 'were', 'when', 'your', 'can', 'said', 'there', 'each', 'which',
+	'their', 'will', 'about', 'out', 'them', 'then', 'she', 'many', 'some', 'would', 'like', 'into',
+	'just', 'know', 'take', 'come', 'could', 'than', 'now', 'down', 'been', 'here', 'where', 'never',
+	'don', 'cant', 'wont', 'im', 'youre', 'its', 'my', 'me', 'we', 'our', 'love', 'heart', 'night'
+]);
 const LATIN_CHAR = /[a-z]/i;
 const LETTER = /\p{L}/gu;
 
@@ -181,6 +191,33 @@ export function buildLyricsVariants(
 
 	ensureOriginalFirst(variants);
 
+function likelyNonEnglish(text: string): boolean {
+	const cleaned = stripLrcTimestamps(text)
+		.map((line) => line.body)
+		.join(' ')
+		.trim();
+	if (!cleaned) return false;
+	if (NON_LATIN_SCRIPT.test(cleaned)) return true;
+	const letters = cleaned.match(LETTER);
+	if (!letters || letters.length < 24) return false;
+	let accented = 0;
+	for (const ch of letters) {
+		if (ACCENTED_LATIN.test(ch)) accented += 1;
+	}
+	if (accented >= 3 && accented / letters.length >= 0.015) return true;
+	const words = cleaned
+		.toLowerCase()
+		.replace(/['’]/g, '')
+		.split(/[^a-z]+/)
+		.filter((w) => w.length >= 2);
+	if (words.length < 15) return false;
+	let hits = 0;
+	for (const w of words) {
+		if (ENGLISH_STOPWORDS.has(w)) hits += 1;
+	}
+	return hits / words.length < 0.08;
+}
+
 	const japaneseVariant = variants.find((variant) => {
 		const text = (variant.kind === 'plain' ? variant.plain : variant.synced) ?? '';
 		return hasJapanese(text);
@@ -194,6 +231,20 @@ export function buildLyricsVariants(
 			label: 'Romaji',
 			kind: 'romaji',
 			sourceVariantId: japaneseVariant.id
+		});
+	}
+
+	const hasEnglish = variants.some((variant) => variant.label.toLowerCase() === 'english');
+	const primary = variants[0];
+	const primaryText = primary
+		? ((primary.kind === 'plain' ? primary.plain : primary.synced) ?? '')
+		: '';
+	if (primary && !hasEnglish && likelyNonEnglish(primaryText)) {
+		variants.push({
+			id: 'english',
+			label: 'English',
+			kind: 'english',
+			sourceVariantId: primary.id
 		});
 	}
 

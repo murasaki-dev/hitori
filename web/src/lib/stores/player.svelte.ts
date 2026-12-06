@@ -81,6 +81,8 @@ class PlayerStore {
 	lyricsVariantId = $state<string | null>(null);
 	generatedRomaji = $state<string | null>(null);
 	romajiLoading = $state(false);
+	generatedEnglish = $state<string | null>(null);
+	englishLoading = $state(false);
 	remote = $state<RemoteTarget | null>(null);
 	bridgeStatus = $state<MediaBridgeStatus | null>(null);
 	switchingBridge = $state(false);
@@ -107,6 +109,11 @@ class PlayerStore {
 			null;
 		if (!found) return null;
 		if (found.kind === 'romaji') return { ...found, synced: this.generatedRomaji ?? undefined };
+		if (found.kind === 'english') {
+			const source = variants.find((v) => v.id === found.sourceVariantId);
+			if (source?.synced) return { ...found, synced: this.generatedEnglish ?? undefined };
+			return { ...found, plain: this.generatedEnglish ?? undefined };
+		}
 		return found;
 	});
 	lyricsLines = $derived(parseLrc(this.activeLyricsVariant?.synced));
@@ -115,7 +122,9 @@ class PlayerStore {
 			? this.activeLyricsVariant.plain
 			: this.activeLyricsVariant?.kind === 'romaji' && !this.lyricsLines.length
 				? this.generatedRomaji
-				: null
+				: this.activeLyricsVariant?.kind === 'english' && !this.lyricsLines.length
+					? this.generatedEnglish
+					: null
 	);
 
 	#recentTrackIds: number[] = [];
@@ -131,6 +140,8 @@ class PlayerStore {
 	#lyricsRequest = 0;
 	#romajiRequest = 0;
 	#romajiTrackId: number | null = null;
+	#englishRequest = 0;
+	#englishTrackId: number | null = null;
 	#seekTimer: ReturnType<typeof setTimeout> | null = null;
 	#volumeTimer: ReturnType<typeof setTimeout> | null = null;
 	#beforePlayListeners = new Set<() => void>();
@@ -1122,6 +1133,10 @@ class PlayerStore {
 		this.romajiLoading = false;
 		this.#romajiRequest += 1;
 		this.#romajiTrackId = null;
+		this.generatedEnglish = null;
+		this.englishLoading = false;
+		this.#englishRequest += 1;
+		this.#englishTrackId = null;
 		try {
 			const lyrics = await api.lyrics(trackId);
 			if (token === this.#lyricsRequest) this.lyrics = lyrics;
@@ -1135,13 +1150,60 @@ class PlayerStore {
 	async selectLyricsVariant(id: string) {
 		const variant = this.lyricsVariants.find((entry) => entry.id === id);
 		if (!variant) return;
-		if (variant.kind !== 'romaji') {
+		if (variant.kind !== 'romaji' && variant.kind !== 'english') {
 			this.lyricsVariantId = variant.id;
 			return;
 		}
 
 		const trackId = this.current?.id ?? 0;
 		this.lyricsVariantId = variant.id;
+
+		if (variant.kind === 'english') {
+			if (this.generatedEnglish && this.#englishTrackId === trackId) return;
+			const source = this.lyricsVariants.find((entry) => entry.id === variant.sourceVariantId);
+			if (!source) {
+				this.lyricsVariantId = null;
+				return;
+			}
+			const requestToken = ++this.#englishRequest;
+			const lyricsToken = this.#lyricsRequest;
+			const stillCurrent = () =>
+				requestToken === this.#englishRequest && lyricsToken === this.#lyricsRequest;
+			this.englishLoading = true;
+			try {
+				let generated: string | null = null;
+				if (source.synced) {
+					const lines = stripLrcTimestamps(source.synced).filter((line) => line.prefix && line.body);
+					const body = lines.map((line) => line.body).join('\n');
+					const result = await api.translateLyrics(body, trackId || undefined);
+					if (!stillCurrent()) return;
+					const translated = result.text.split(/\r?\n/);
+					generated = lines
+						.map((line, index) => {
+							const text = (translated[index] ?? '').trim();
+							return `${line.prefix} ${text || line.body}`;
+						})
+						.join('\n');
+				} else if (source.plain) {
+					const result = await api.translateLyrics(source.plain, trackId || undefined);
+					if (!stillCurrent()) return;
+					generated = result.text;
+				}
+				if (!stillCurrent()) return;
+				this.generatedEnglish = generated;
+				this.#englishTrackId = trackId;
+			} catch (error) {
+				if (!stillCurrent()) return;
+				toast.error(messageOf(error, 'Could not translate lyrics to English'));
+				if (this.lyricsVariantId === variant.id) this.lyricsVariantId = source.id;
+				this.generatedEnglish = null;
+				this.#englishTrackId = null;
+			} finally {
+				if (requestToken === this.#englishRequest) this.englishLoading = false;
+			}
+			return;
+		}
+
 		if (this.generatedRomaji && this.#romajiTrackId === trackId) return;
 
 		const source = this.lyricsVariants.find((entry) => entry.id === variant.sourceVariantId);

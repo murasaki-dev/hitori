@@ -114,6 +114,151 @@ pub async fn convert_handler(
     Ok(Json(json!({ "text": text })))
 }
 
+// ───────────────────────────── lyrics translation ─────────────────────────────
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TranslateRequest {
+    pub text: String,
+    pub track_id: Option<i64>,
+    pub target_lang: Option<String>,
+}
+
+fn sha256_hex(text: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let hash = Sha256::digest(text.as_bytes());
+    hash.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn split_chunks_by_lines(text: &str, max_bytes: usize) -> Vec<String> {
+    let mut chunks = Vec::new();
+    let mut current = String::new();
+    for line in text.split('\n') {
+        if !current.is_empty() && current.len() + 1 + line.len() > max_bytes {
+            chunks.push(std::mem::take(&mut current));
+        }
+        if !current.is_empty() {
+            current.push('\n');
+        }
+        current.push_str(line);
+    }
+    if !current.is_empty() {
+        chunks.push(current);
+    }
+    chunks
+}
+
+async fn translate_chunk(
+    http: &reqwest::Client,
+    chunk: &str,
+    target_lang: &str,
+) -> ApiResult<(String, Option<String>)> {
+    let resp = http
+        .post("https://translate.googleapis.com/translate_a/single")
+        .query(&[
+            ("client", "gtx"),
+            ("sl", "auto"),
+            ("tl", target_lang),
+            ("dt", "t"),
+        ])
+        .form(&[("q", chunk)])
+        .timeout(Duration::from_secs(15))
+        .send()
+        .await
+        .map_err(|e| {
+            tracing::warn!("lyrics translation request failed: {e}");
+            ApiError::unavailable("Lyrics translation service is unreachable")
+        })?;
+    if !resp.status().is_success() {
+        return Err(ApiError::unavailable(format!(
+            "Lyrics translation failed (HTTP {})",
+            resp.status().as_u16()
+        )));
+    }
+    let val: Value = resp
+        .json()
+        .await
+        .map_err(|_| ApiError::unavailable("Lyrics translation returned invalid JSON"))?;
+    let segments = val
+        .get(0)
+        .and_then(Value::as_array)
+        .ok_or_else(|| ApiError::unavailable("Unexpected lyrics translation response"))?;
+    let mut out = String::new();
+    for seg in segments {
+        if let Some(piece) = seg.get(0).and_then(Value::as_str) {
+            out.push_str(piece);
+        }
+    }
+    let detected = val.get(2).and_then(Value::as_str).map(str::to_string);
+    Ok((out, detected))
+}
+
+pub async fn translate_handler(
+    State(app): State<AppState>,
+    Json(req): Json<TranslateRequest>,
+) -> ApiResult<Json<Value>> {
+    let Some(text) = validate(&req.text)? else {
+        return Ok(Json(json!({ "text": "", "cached": false })));
+    };
+    let target_lang = req
+        .target_lang
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= 10 && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'))
+        .unwrap_or("en")
+        .to_ascii_lowercase();
+
+    let source_hash = sha256_hex(&text);
+    if let Some(track_id) = req.track_id {
+        let cached: Option<String> = {
+            let conn = app.db.lock().unwrap();
+            use rusqlite::OptionalExtension;
+            conn.query_row(
+                "SELECT text FROM lyrics_translations WHERE track_id = ?1 AND source_hash = ?2 AND target_lang = ?3",
+                rusqlite::params![track_id, &source_hash, &target_lang],
+                |r| r.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+        };
+        if let Some(translated) = cached {
+            return Ok(Json(json!({ "text": translated, "cached": true })));
+        }
+    }
+
+    let chunks = split_chunks_by_lines(&text, 2800);
+    let mut parts = Vec::with_capacity(chunks.len());
+    let mut detected_lang: Option<String> = None;
+    for chunk in chunks {
+        let (piece, detected) = translate_chunk(&app.http, &chunk, &target_lang).await?;
+        if detected_lang.is_none() {
+            detected_lang = detected;
+        }
+        parts.push(piece);
+    }
+    let translated = parts.join("\n");
+
+    if let Some(track_id) = req.track_id {
+        let conn = app.db.lock().unwrap();
+        if crate::models::track_exists(&conn, track_id).unwrap_or(false) {
+            let _ = conn.execute(
+                "INSERT INTO lyrics_translations(track_id, source_hash, target_lang, text, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(track_id, source_hash, target_lang)
+                 DO UPDATE SET text = excluded.text, created_at = excluded.created_at",
+                rusqlite::params![track_id, &source_hash, &target_lang, &translated, crate::db::now_secs()],
+            );
+        }
+    }
+
+    Ok(Json(json!({
+        "text": translated,
+        "detectedLang": detected_lang,
+        "cached": false
+    })))
+}
+
 // ───────────────────────────── romaji search indexing ─────────────────────────────
 
 pub fn contains_japanese(s: &str) -> bool {

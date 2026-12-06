@@ -227,6 +227,7 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/api/tracks/{id}/lyrics", get(library::get_lyrics).put(library::put_lyrics))
         .route("/api/lyrics/romaji", post(romaji::convert_handler))
+        .route("/api/lyrics/translate", post(romaji::translate_handler))
         .route("/api/tracks/{id}/refresh/lyrics", post(metadata::refresh_lyrics_handler))
         .route("/api/tracks/{id}/refresh/artwork", post(metadata::refresh_artwork_handler))
         .route("/api/tracks/{id}/recognize", post(recognition::recognize_track_handler))

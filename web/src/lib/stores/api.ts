@@ -1160,6 +1160,11 @@ export const api = {
 		request<{ found: boolean; track: Track }>(`/api/tracks/${id}/refresh/lyrics`, { method: 'POST' }),
 	romaji: (text: string) =>
 		request<{ text: string }>('/api/lyrics/romaji', jsonBody('POST', { text })),
+	translateLyrics: (text: string, trackId?: number) =>
+		request<{ text: string; detectedLang?: string | null; cached?: boolean }>(
+			'/api/lyrics/translate',
+			jsonBody('POST', { text, trackId })
+		),
 	refreshArtwork: (id: number) =>
 		request<{ found: boolean; track: Track }>(`/api/tracks/${id}/refresh/artwork`, { method: 'POST' }),
 	updateTrack: (id: number, body: TrackPatchBody) =>
