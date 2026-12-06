@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.3
+
+- Cap embedded AudioMuse-AI thread counts (`OMP/OPENBLAS/MKL/NUMEXPR_NUM_THREADS=1`), job queue depth (`MAX_QUEUED_ANALYSIS_JOBS=4`, `MAX_CONCURRENT_BATCH_JOBS=1`), Gunicorn threads, and PostgreSQL buffers, and run AudioMuse workers at lower CPU priority (`nice`) to prevent OOM kills while analyzing large libraries.
+
 ## 0.3.2
 
 - Fix Docker build failure caused by an unsupported `--prefer-binary` flag passed to `uv pip install`.

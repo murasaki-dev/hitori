@@ -115,8 +115,8 @@ start_local_audiomuse() {
         cat >> "${PG_DATA}/postgresql.conf" <<'PGCONF'
 listen_addresses = '127.0.0.1'
 port = 5432
-max_connections = 40
-shared_buffers = 64MB
+max_connections = 20
+shared_buffers = 32MB
 PGCONF
     fi
 
@@ -142,14 +142,22 @@ PGCONF
     export ENABLE_CLUSTERING_EMBEDDINGS="true"
     export AUTH_ENABLED="false"
     export PYTHONPATH="/opt/audiomuse"
+    # Keep embedded AudioMuse-AI gentle on RAM/CPU so large libraries don't trigger OOM kills.
+    export OMP_NUM_THREADS="1"
+    export OPENBLAS_NUM_THREADS="1"
+    export MKL_NUM_THREADS="1"
+    export NUMEXPR_NUM_THREADS="1"
+    export MAX_QUEUED_ANALYSIS_JOBS="4"
+    export MAX_CONCURRENT_BATCH_JOBS="1"
+    export REBUILD_INDEX_BATCH_SIZE="250"
 
     bashio::log.info "Starting embedded AudioMuse-AI API and background workers on 127.0.0.1:8000..."
     (
         cd /opt/audiomuse
-        exec /opt/audiomuse-venv/bin/gunicorn \
+        exec nice -n 10 /opt/audiomuse-venv/bin/gunicorn \
             --bind 127.0.0.1:8000 \
             --workers 1 \
-            --threads 4 \
+            --threads 2 \
             --worker-class gthread \
             --keep-alive 5 \
             --timeout 300 \
@@ -159,19 +167,19 @@ PGCONF
 
     (
         cd /opt/audiomuse
-        exec /opt/audiomuse-venv/bin/python -u -m taskqueue.worker --queue high
+        exec nice -n 15 /opt/audiomuse-venv/bin/python -u -m taskqueue.worker --queue high
     ) >> /data/audiomuse-worker.log 2>&1 &
     LOCAL_AUDIOMUSE_PIDS+=("$!")
 
     (
         cd /opt/audiomuse
-        exec /opt/audiomuse-venv/bin/python -u -m taskqueue.worker --queue default
+        exec nice -n 15 /opt/audiomuse-venv/bin/python -u -m taskqueue.worker --queue default
     ) >> /data/audiomuse-worker.log 2>&1 &
     LOCAL_AUDIOMUSE_PIDS+=("$!")
 
     (
         cd /opt/audiomuse
-        exec /opt/audiomuse-venv/bin/python -u -m taskqueue.maintenance
+        exec nice -n 15 /opt/audiomuse-venv/bin/python -u -m taskqueue.maintenance
     ) >> /data/audiomuse-worker.log 2>&1 &
     LOCAL_AUDIOMUSE_PIDS+=("$!")
 
