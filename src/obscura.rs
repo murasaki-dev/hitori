@@ -1823,27 +1823,45 @@ pub async fn fetch_spotify_home_with_cookies(
 
 const SPOTIFY_LYRICS_CDP_HOOK: &str = r##"(() => {
   window.__hitoriToken = null;
+  window.__hitoriClientToken = null;
+  const recordHeader = (name, value) => {
+    if (!name || typeof value !== 'string') return;
+    const k = String(name).toLowerCase();
+    if (k === 'authorization' && value.startsWith('Bearer ')) {
+      window.__hitoriToken = value.slice(7);
+    } else if (k === 'client-token' && value.length > 10) {
+      window.__hitoriClientToken = value;
+    }
+  };
+  const scanHeaders = (headers) => {
+    if (!headers) return;
+    if (typeof headers.forEach === 'function') {
+      headers.forEach((v, k) => recordHeader(k, v));
+    } else if (Array.isArray(headers)) {
+      for (const pair of headers) {
+        if (Array.isArray(pair) && pair.length >= 2) recordHeader(pair[0], pair[1]);
+      }
+    } else if (typeof headers === 'object') {
+      for (const [k, v] of Object.entries(headers)) recordHeader(k, v);
+    }
+  };
   const origFetch = window.fetch;
   if (typeof origFetch === 'function') {
     window.fetch = function(input, init) {
       try {
-        const headers = (init && init.headers) || (input && input.headers);
-        let auth = null;
-        if (headers) {
-          if (typeof headers.get === 'function') {
-            auth = headers.get('authorization') || headers.get('Authorization');
-          } else if (Array.isArray(headers)) {
-            const pair = headers.find(([k]) => String(k).toLowerCase() === 'authorization');
-            if (pair) auth = pair[1];
-          } else {
-            auth = headers.authorization || headers.Authorization;
-          }
-        }
-        if (typeof auth === 'string' && auth.startsWith('Bearer ')) {
-          window.__hitoriToken = auth.slice(7);
-        }
+        if (init && init.headers) scanHeaders(init.headers);
+        if (input && input.headers) scanHeaders(input.headers);
       } catch (_) {}
       return origFetch.apply(this, arguments);
+    };
+  }
+  const origSetHeader = XMLHttpRequest && XMLHttpRequest.prototype && XMLHttpRequest.prototype.setRequestHeader;
+  if (typeof origSetHeader === 'function') {
+    XMLHttpRequest.prototype.setRequestHeader = function(name, value) {
+      try {
+        recordHeader(name, value);
+      } catch (_) {}
+      return origSetHeader.apply(this, arguments);
     };
   }
 })()"##;
@@ -1859,8 +1877,17 @@ const SPOTIFY_LYRICS_CDP_SCRIPT: &str = r##"(() => {
     const cs = Math.floor((total % 1000) / 10);
     return '[' + String(mins).padStart(2, '0') + ':' + String(secs).padStart(2, '0') + '.' + String(cs).padStart(2, '0') + ']';
   };
+  const findTrackIdInDom = () => {
+    const links = document.querySelectorAll('main a[href*="/track/"], [data-testid="tracklist-row"] a[href*="/track/"]');
+    for (const a of links) {
+      const href = a.getAttribute('href') || '';
+      const m = href.match(/\/track\/([A-Za-z0-9]{22})/);
+      if (m) return m[1];
+    }
+    return null;
+  };
   return (async () => {
-    const deadline = Date.now() + 14000;
+    const deadline = Date.now() + 16000;
     while (!window.__hitoriToken && Date.now() < deadline) {
       await sleep(250);
     }
@@ -1868,31 +1895,47 @@ const SPOTIFY_LYRICS_CDP_SCRIPT: &str = r##"(() => {
     if (!token) {
       return { ok: false, error: 'Could not obtain Spotify session token; re-sync Spotify cookies in Settings.' };
     }
+    // Give Spotify a short moment to also issue its client-token header if not captured yet.
+    const ctDeadline = Date.now() + 3000;
+    while (!window.__hitoriClientToken && Date.now() < ctDeadline) {
+      await sleep(200);
+    }
+
+    const headers = {
+      Authorization: 'Bearer ' + token,
+      'app-platform': 'WebPlayer',
+      Accept: 'application/json'
+    };
+    if (window.__hitoriClientToken) {
+      headers['client-token'] = window.__hitoriClientToken;
+    }
 
     let trackId = KNOWN_ID || null;
     if (!trackId) {
-      const searchUrl = 'https://api.spotify.com/v1/search?type=track&limit=5&q=' + encodeURIComponent(QUERY);
-      const sResp = await fetch(searchUrl, {
-        headers: { Authorization: 'Bearer ' + token }
-      });
-      if (!sResp.ok) {
-        return { ok: false, error: 'Spotify track search failed (HTTP ' + sResp.status + ')' };
+      try {
+        const searchUrl = 'https://api.spotify.com/v1/search?type=track&limit=5&q=' + encodeURIComponent(QUERY);
+        const sResp = await fetch(searchUrl, { headers });
+        if (sResp.ok) {
+          const sData = await sResp.json();
+          const first = sData && sData.tracks && Array.isArray(sData.tracks.items) ? sData.tracks.items[0] : null;
+          if (first && first.id) trackId = String(first.id);
+        }
+      } catch (_) {}
+      if (!trackId) {
+        const domDeadline = Date.now() + 6000;
+        while (!trackId && Date.now() < domDeadline) {
+          trackId = findTrackIdInDom();
+          if (trackId) break;
+          await sleep(300);
+        }
       }
-      const sData = await sResp.json();
-      const first = sData && sData.tracks && Array.isArray(sData.tracks.items) ? sData.tracks.items[0] : null;
-      trackId = first && first.id ? String(first.id) : null;
       if (!trackId) {
         return { ok: false, error: 'No matching track found on Spotify' };
       }
     }
 
     const lyrUrl = 'https://spclient.wg.spotify.com/color-lyrics/v2/track/' + encodeURIComponent(trackId) + '?format=json&vocalRemoval=false&market=from_token';
-    const lResp = await fetch(lyrUrl, {
-      headers: {
-        Authorization: 'Bearer ' + token,
-        'app-platform': 'WebPlayer'
-      }
-    });
+    const lResp = await fetch(lyrUrl, { headers });
     if (lResp.status === 404) {
       return { ok: false, error: 'Spotify has no lyrics for this track', trackId };
     }
@@ -1959,6 +2002,9 @@ async fn run_spotify_lyrics_cdp(
         .ok_or_else(|| "CDP Target.attachToTarget returned no sessionId".to_string())?
         .to_string();
     let _ = cdp
+        .call("Page.enable", serde_json::json!({}), Some(&session_id))
+        .await;
+    let _ = cdp
         .call(
             "Page.addScriptToEvaluateOnNewDocument",
             serde_json::json!({ "source": SPOTIFY_LYRICS_CDP_HOOK }),
@@ -1967,7 +2013,22 @@ async fn run_spotify_lyrics_cdp(
         .await;
     let nav_url = match track_id {
         Some(id) => format!("https://open.spotify.com/track/{id}"),
-        None => "https://open.spotify.com/".to_string(),
+        None => {
+            let trimmed = query.trim();
+            if trimmed.is_empty() {
+                "https://open.spotify.com/".to_string()
+            } else {
+                let mut encoded = String::with_capacity(trimmed.len() * 3);
+                for b in trimmed.as_bytes() {
+                    if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+                        encoded.push(*b as char);
+                    } else {
+                        encoded.push_str(&format!("%{:02X}", b));
+                    }
+                }
+                format!("https://open.spotify.com/search/{encoded}/tracks")
+            }
+        }
     };
     cdp.call(
         "Page.navigate",

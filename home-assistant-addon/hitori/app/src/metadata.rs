@@ -193,13 +193,53 @@ fn choose_candidate<'a>(items: &'a [Value], track_duration: f64) -> Option<&'a V
     })
 }
 
+fn looks_english(s: &str) -> bool {
+    if !mostly_latin(s) {
+        return false;
+    }
+    const STOPWORDS: &[&str] = &[
+        "the", "and", "you", "that", "was", "for", "are", "with", "this", "have", "from", "not",
+        "but", "what", "all", "when", "your", "can", "will", "just", "know", "never", "dont",
+        "cant", "wont", "my", "me", "we", "our", "love", "heart", "night",
+    ];
+    let mut total = 0usize;
+    let mut hits = 0usize;
+    let mut accented = 0usize;
+    let mut letters = 0usize;
+    for ch in s.chars() {
+        if ch.is_alphabetic() {
+            letters += 1;
+            if !ch.is_ascii() {
+                accented += 1;
+            }
+        }
+    }
+    if letters >= 24 && accented >= 3 && (accented as f64 / letters as f64) >= 0.015 {
+        return false;
+    }
+    for raw in s.split(|c: char| !c.is_ascii_alphabetic() && c != '\'') {
+        let w: String = raw.chars().filter(|c| c.is_ascii_alphabetic()).collect::<String>().to_ascii_lowercase();
+        if w.len() < 2 {
+            continue;
+        }
+        total += 1;
+        if STOPWORDS.contains(&w.as_str()) {
+            hits += 1;
+        }
+    }
+    if total < 12 {
+        return true;
+    }
+    (hits as f64 / total as f64) >= 0.08
+}
+
 /// Choose an English plain-text translation without mixing a far-away record.
 fn translation_for(chosen: &Value, items: &[Value], track_duration: f64) -> Option<String> {
     let synced = str_field(chosen, "syncedLyrics").unwrap_or_default();
     let synced_latin = mostly_latin(&synced);
     let plain = str_field(chosen, "plainLyrics");
     if let Some(p) = plain.as_ref() {
-        if mostly_latin(p) && !synced_latin {
+        if looks_english(p) && !synced_latin {
             return Some(p.clone());
         }
     }
@@ -218,7 +258,7 @@ fn translation_for(chosen: &Value, items: &[Value], track_duration: f64) -> Opti
             continue;
         }
         let Some(p) = str_field(item, "plainLyrics") else { continue };
-        if !mostly_latin(&p) {
+        if !looks_english(&p) {
             continue;
         }
         let Some(d) = item.get("duration").and_then(|d| d.as_f64()) else { continue };
@@ -510,10 +550,10 @@ pub async fn refresh_lyrics_from(
         match fetch_spotify_lyrics(app, id, &key.title, &key.artist).await {
             Ok(lyrics) => chosen = Some((lyrics, "spotify")),
             Err(err) => {
+                tracing::warn!("spotify lyrics failed for track {id} ({} - {}): {err}", key.artist, key.title);
                 if force {
                     return Err(crate::error::ApiError::unavailable(err));
                 }
-                tracing::debug!("spotify lyrics failed for {id}: {err}");
             }
         }
     } else {

@@ -90,6 +90,33 @@ function dominantSegmentCount(counts: number[]): number | null {
 	return bestCount / counts.length >= 0.8 ? best : null;
 }
 
+function likelyNonEnglish(text: string): boolean {
+	const cleaned = stripLrcTimestamps(text)
+		.map((line) => line.body)
+		.join(' ')
+		.trim();
+	if (!cleaned) return false;
+	if (NON_LATIN_SCRIPT.test(cleaned)) return true;
+	const letters = cleaned.match(LETTER);
+	if (!letters || letters.length < 24) return false;
+	let accented = 0;
+	for (const ch of letters) {
+		if (ACCENTED_LATIN.test(ch)) accented += 1;
+	}
+	if (accented >= 3 && accented / letters.length >= 0.015) return true;
+	const words = cleaned
+		.toLowerCase()
+		.replace(/['’]/g, '')
+		.split(/[^a-z]+/)
+		.filter((w) => w.length >= 2);
+	if (words.length < 15) return false;
+	let hits = 0;
+	for (const w of words) {
+		if (ENGLISH_STOPWORDS.has(w)) hits += 1;
+	}
+	return hits / words.length < 0.08;
+}
+
 function labelSegments(segments: string[], count: number): string[] {
 	const labels: string[] = [];
 	let sawJapanese = false;
@@ -105,7 +132,8 @@ function labelSegments(segments: string[], count: number): string[] {
 		} else if (mostlyLatin(text)) {
 			if (hasHangul(previous)) labels.push('Romanized');
 			else if (hasJapanese(previous)) labels.push('Romaji');
-			else labels.push('English');
+			else if (!likelyNonEnglish(text)) labels.push('English');
+			else labels.push('Translation');
 		} else if (sawJapanese) {
 			labels.push('Translation');
 		} else {
@@ -180,9 +208,10 @@ export function buildLyricsVariants(
 			(variant) => variant.kind === 'synced' && normalizedText(variant.synced ?? '') === normalizedPlain
 		);
 		if (!duplicate) {
+			const isEnglishPlain = mostlyLatin(plain) && !likelyNonEnglish(plain);
 			variants.push({
 				id: 'plain',
-				label: mostlyLatin(plain) ? 'English' : 'Translation',
+				label: isEnglishPlain ? 'English' : 'Translation',
 				kind: 'plain',
 				plain
 			});
@@ -190,33 +219,6 @@ export function buildLyricsVariants(
 	}
 
 	ensureOriginalFirst(variants);
-
-function likelyNonEnglish(text: string): boolean {
-	const cleaned = stripLrcTimestamps(text)
-		.map((line) => line.body)
-		.join(' ')
-		.trim();
-	if (!cleaned) return false;
-	if (NON_LATIN_SCRIPT.test(cleaned)) return true;
-	const letters = cleaned.match(LETTER);
-	if (!letters || letters.length < 24) return false;
-	let accented = 0;
-	for (const ch of letters) {
-		if (ACCENTED_LATIN.test(ch)) accented += 1;
-	}
-	if (accented >= 3 && accented / letters.length >= 0.015) return true;
-	const words = cleaned
-		.toLowerCase()
-		.replace(/['’]/g, '')
-		.split(/[^a-z]+/)
-		.filter((w) => w.length >= 2);
-	if (words.length < 15) return false;
-	let hits = 0;
-	for (const w of words) {
-		if (ENGLISH_STOPWORDS.has(w)) hits += 1;
-	}
-	return hits / words.length < 0.08;
-}
 
 	const japaneseVariant = variants.find((variant) => {
 		const text = (variant.kind === 'plain' ? variant.plain : variant.synced) ?? '';

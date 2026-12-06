@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.9
+
+- Fix Spotify lyrics fetching via Obscura CDP by also capturing Spotify's `client-token` header (from both `fetch` and `XHR`), enabling `Page.enable` before injecting the hook, and falling back to Spotify's web search DOM when resolving a track ID.
+- Fix non-English Latin translations from LRCLIB (such as Spanish lyrics on Japanese songs) being mislabeled as **English** — they are now labeled **Translation**, and the automatic **English** translation tab still appears with synced timestamps.
+
 ## 0.3.8
 
 - Add **Spotify synced lyrics** as an automatic fallback when LRCLIB does not have synced lyrics (using your synced Spotify cookies via Obscura).
