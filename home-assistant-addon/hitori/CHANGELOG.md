@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.4
+
+- Move embedded PostgreSQL and AudioMuse-AI to dedicated internal loopback ports (`5439` and `8109`), automatically clean up stale `postmaster.pid` lockfiles, and wait cleanly for `pg_isready` so Postgres starts reliably across restarts.
+- Isolate AudioMuse-AI processes in their own `setsid` sessions so worker signals cannot reach Hitori, bound `cleanup()` shutdown with `timeout 5` so the container never hangs in a dead-port "Running" state, and enable `RUST_BACKTRACE=1` + exit-code logging if Hitori ever exits unexpectedly.
+
 ## 0.3.3
 
 - Cap embedded AudioMuse-AI thread counts (`OMP/OPENBLAS/MKL/NUMEXPR_NUM_THREADS=1`), job queue depth (`MAX_QUEUED_ANALYSIS_JOBS=4`, `MAX_CONCURRENT_BATCH_JOBS=1`), Gunicorn threads, and PostgreSQL buffers, and run AudioMuse workers at lower CPU priority (`nice`) to prevent OOM kills while analyzing large libraries.
