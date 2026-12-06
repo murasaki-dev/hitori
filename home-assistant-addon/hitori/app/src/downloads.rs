@@ -1817,6 +1817,7 @@ pub async fn put_spotify_cookies_handler(
         ApiError::internal(format!("Failed to save Spotify cookies: {e}"))
     })?;
     invalidate_spotify_playlist_cache();
+    invalidate_spotify_home_cache();
     Ok(Json(spotify_cookies_status(&path, &token)))
 }
 
@@ -1837,7 +1838,114 @@ pub async fn delete_spotify_cookies_handler(
         }
     }
     invalidate_spotify_playlist_cache();
+    invalidate_spotify_home_cache();
     Ok(Json(spotify_cookies_status(&path, &token)))
+}
+
+static SPOTIFY_HOME_CACHE: OnceLock<Mutex<Option<(Instant, Value)>>> = OnceLock::new();
+const SPOTIFY_HOME_TTL: Duration = Duration::from_secs(15 * 60);
+
+fn invalidate_spotify_home_cache() {
+    if let Some(cache) = SPOTIFY_HOME_CACHE.get() {
+        if let Ok(mut guard) = cache.lock() {
+            *guard = None;
+        }
+    }
+}
+
+pub async fn spotify_home_handler(
+    State(app): State<AppState>,
+    axum::extract::Query(q): axum::extract::Query<HashMap<String, String>>,
+) -> ApiResult<Json<Value>> {
+    let force_refresh = matches!(
+        q.get("refresh").map(|s| s.as_str()),
+        Some("1" | "true" | "yes")
+    );
+    let cookies_path = app.cfg.spotify_cookies_path();
+    let has_cookies = std::fs::read_to_string(&cookies_path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .and_then(|v| v.as_array().cloned())
+        .is_some_and(|arr| {
+            arr.iter().any(|c| {
+                c.get("name").and_then(Value::as_str) == Some("sp_dc")
+                    && c.get("value")
+                        .and_then(Value::as_str)
+                        .is_some_and(|v| !v.trim().is_empty())
+            })
+        });
+
+    if !has_cookies {
+        return Ok(Json(json!({
+            "configured": false,
+            "authenticated": false,
+            "profileName": null,
+            "shortcuts": [],
+            "sections": [],
+            "cached": false,
+            "fetchedAt": null,
+        })));
+    }
+
+    if !probe_tool(&app.cfg.obscura_bin, &["--version"]).available {
+        return Err(ApiError::unavailable(
+            "Obscura browser tool is not available on this server",
+        ));
+    }
+
+    let cache = SPOTIFY_HOME_CACHE.get_or_init(|| Mutex::new(None));
+    if !force_refresh {
+        if let Ok(guard) = cache.lock() {
+            if let Some((at, payload)) = guard.as_ref() {
+                if at.elapsed() < SPOTIFY_HOME_TTL {
+                    let mut out = payload.clone();
+                    out["cached"] = json!(true);
+                    return Ok(Json(out));
+                }
+            }
+        }
+    }
+
+    let raw = crate::obscura::fetch_spotify_home_with_cookies(&app, &cookies_path)
+        .await
+        .map_err(|e| ApiError::new(StatusCode::BAD_GATEWAY, e))?;
+
+    let authenticated = raw
+        .get("authenticated")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let profile_name = raw
+        .get("profileName")
+        .and_then(Value::as_str)
+        .map(|s| clip_text(s, 120));
+    let shortcuts = raw
+        .get("shortcuts")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let sections = raw
+        .get("sections")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+
+    let payload = json!({
+        "configured": true,
+        "authenticated": authenticated,
+        "profileName": profile_name,
+        "shortcuts": shortcuts,
+        "sections": sections,
+        "cached": false,
+        "fetchedAt": now_secs(),
+    });
+
+    if !sections.is_empty() || !shortcuts.is_empty() {
+        if let Ok(mut guard) = cache.lock() {
+            *guard = Some((Instant::now(), payload.clone()));
+        }
+    }
+
+    Ok(Json(payload))
 }
 
 #[derive(Deserialize)]

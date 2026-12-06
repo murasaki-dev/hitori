@@ -1,5 +1,5 @@
 name: Hitori
-version: "0.3.5"
+version: "0.3.8"
 slug: hitori
 description: Self-hosted music player with SMB/local library, embedded AudioMuse-AI recommendations, Wrapped stats, Internet Radio, Chromecast, lyrics, and Discover downloads
 arch:

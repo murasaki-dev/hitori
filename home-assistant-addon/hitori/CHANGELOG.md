@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.3.8
+
+- Add **Spotify synced lyrics** as an automatic fallback when LRCLIB does not have synced lyrics (using your synced Spotify cookies via Obscura).
+- Add a source selector (`Auto`, `LRCLIB`, `Spotify`) and **Redownload** button in the Lyrics panel so you can re-fetch lyrics from a specific provider whenever the current match is wrong or unsynced, along with a badge showing the active lyrics source.
+
+## 0.3.7
+
+- Dismiss old failed download jobs automatically when retrying (single retry or Retry failed) so duplicate failed entries no longer stay in the queue.
+- Add a **Clear failed** button to the Downloads header and a **Search** button on every failed download card to quickly find an alternative source.
+- Update playlist preview tracks live to **Already in library** as soon as their download completes (and re-enable Download if a track fails).
+
+## 0.3.6
+
+- Add a **Spotify For You** tab on the Discover page that uses your synced Spotify cookies via Obscura to display your personalized Spotify Home (Daily Mixes, Discover Weekly, Release Radar, and Recommended Radio) in a Spotify-style shelf layout, with one-click playlist preview and direct downloading into Hitori.
+
 ## 0.3.5
 
 - Expand `spotdl` Spotify download audio providers to `--audio youtube-music youtube soundcloud bandcamp` (keeping strict match filtering enabled) so tracks missing from YouTube Music can still be found on YouTube, SoundCloud, or Bandcamp.

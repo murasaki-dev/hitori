@@ -314,6 +314,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/providers/{id}", put(providers::toggle))
         // web search (Obscura) & downloads (yt-dlp / spotdl)
         .route("/api/web-search", get(obscura::web_search_handler))
+        .route("/api/discover/spotify-home", get(downloads::spotify_home_handler))
         .route("/api/acquisition/tools", get(obscura::tools_handler))
         .route(
             "/api/downloads",

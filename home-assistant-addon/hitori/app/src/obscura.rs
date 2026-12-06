@@ -1579,6 +1579,504 @@ pub async fn fetch_spotify_playlist_with_cookies(
     outcome
 }
 
+const SPOTIFY_HOME_CDP_SCRIPT: &str = r##"(() => {
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const txt = (el) => ((el && el.textContent) || '').replace(/\s+/g, ' ').trim();
+  const pickImg = (el) => {
+    const img = el && el.querySelector('img[src*="scdn.co"], img[src*="spotifycdn.com"], img[src^="https://"]');
+    return img ? (img.getAttribute('src') || null) : null;
+  };
+  return (async () => {
+    const deadline = Date.now() + 18000;
+    while (Date.now() < deadline) {
+      const links = document.querySelectorAll('main a[href*="/playlist/"]');
+      if (links.length >= 6) break;
+      await sleep(350);
+    }
+    const scroller = document.querySelector('.main-view-container__scroll-node [data-overlayscrollbars-viewport]')
+      || document.querySelector('.main-view-container__scroll-node')
+      || document.querySelector('main')
+      || document.scrollingElement;
+    if (scroller) {
+      for (let i = 0; i < 4; i++) {
+        scroller.scrollTop = (scroller.scrollTop || 0) + 900;
+        await sleep(350);
+      }
+      scroller.scrollTop = 0;
+    }
+
+    const userBtn = document.querySelector('[data-testid="user-widget-link"], [data-testid="user-widget-avatar"]');
+    const loginBtn = document.querySelector('[data-testid="login-button"]');
+    const authenticated = Boolean(userBtn) || (!loginBtn && document.querySelectorAll('main a[href*="/playlist/37i9dQZF1E"]').length > 0);
+    const profileName = userBtn ? (userBtn.getAttribute('aria-label') || userBtn.getAttribute('title') || txt(userBtn) || null) : null;
+
+    const sections = [];
+    const seenGlobal = new Set();
+
+    const extractCard = (el) => {
+      const link = el.matches('a[href*="/playlist/"]') ? el : el.querySelector('a[href*="/playlist/"]');
+      if (!link) return null;
+      const href = link.getAttribute('href') || '';
+      const m = href.match(/\/playlist\/([A-Za-z0-9]{16,32})/);
+      if (!m) return null;
+      const id = m[1];
+      const titleEl = el.querySelector('[data-testid="card-title"], a[title], p[dir="auto"]') || link;
+      const title = (titleEl && (titleEl.getAttribute('title') || txt(titleEl))) || txt(link);
+      if (!title) return null;
+      const subEl = el.querySelector('[data-testid="card-subtitle"], [class*="LineClamp"]:not([data-testid="card-title"])');
+      let subtitle = subEl ? txt(subEl) : '';
+      if (subtitle === title) subtitle = '';
+      const thumbnailUrl = pickImg(el);
+      return {
+        id,
+        url: 'https://open.spotify.com/playlist/' + id,
+        title,
+        subtitle,
+        thumbnailUrl
+      };
+    };
+
+    const main = document.querySelector('main') || document;
+
+    // 1. Capture Spotify's top shortcut grid (Daily Mixes / Jump back in).
+    const shortcuts = [];
+    const shortcutNodes = main.querySelectorAll('[data-testid="shortcut-item"], [data-testid="home-page"] > section:first-of-type a[href*="/playlist/"]');
+    for (const node of shortcutNodes) {
+      const card = extractCard(node.closest('[data-testid="shortcut-item"]') || node);
+      if (card && !seenGlobal.has('shortcut:' + card.id)) {
+        seenGlobal.add('shortcut:' + card.id);
+        shortcuts.push(card);
+      }
+      if (shortcuts.length >= 8) break;
+    }
+
+    // 2. Capture all named Spotify Home shelves.
+    const shelfEls = Array.from(main.querySelectorAll('section[aria-label], [data-testid="component-shelf"]'));
+    const usedShelfTitles = new Set();
+    for (const shelf of shelfEls) {
+      const headingEl = shelf.querySelector('h2, [data-testid="component-shelf-header"] a, [data-testid="component-shelf-header"] span');
+      const title = (shelf.getAttribute('aria-label') || txt(headingEl) || '').trim();
+      if (!title || usedShelfTitles.has(title.toLowerCase())) continue;
+
+      const items = [];
+      const seenShelf = new Set();
+      const cards = shelf.querySelectorAll('[data-testid="card"], [role="group"], [data-testid="herocard-click-handler"]');
+      const candidates = cards.length ? Array.from(cards) : Array.from(shelf.querySelectorAll('a[href*="/playlist/"]'));
+      for (const node of candidates) {
+        const card = extractCard(node);
+        if (!card || seenShelf.has(card.id)) continue;
+        seenShelf.add(card.id);
+        items.push(card);
+        if (items.length >= 20) break;
+      }
+      if (items.length > 0) {
+        usedShelfTitles.add(title.toLowerCase());
+        sections.push({ title, items });
+      }
+    }
+
+    // Fallback: if Spotify changed shelf wrappers, gather all playlist links on the page.
+    if (sections.length === 0) {
+      const fallback = [];
+      const seen = new Set();
+      for (const a of Array.from(main.querySelectorAll('a[href*="/playlist/"]'))) {
+        const card = extractCard(a.closest('div') || a);
+        if (card && !seen.has(card.id)) {
+          seen.add(card.id);
+          fallback.push(card);
+          if (fallback.length >= 30) break;
+        }
+      }
+      if (fallback.length > 0) {
+        sections.push({ title: 'Made For You', items: fallback });
+      }
+    }
+
+    return { authenticated, profileName, shortcuts, sections };
+  })();
+})()"##;
+
+async fn run_spotify_home_cdp(host: &str, port: u16, ws_path: &str) -> Result<Value, String> {
+    let reader = ws_connect(host, port, ws_path).await?;
+    let mut cdp = CdpClient::new(reader);
+    let target = cdp
+        .call("Target.createTarget", serde_json::json!({ "url": "about:blank" }), None)
+        .await?;
+    let target_id = target
+        .get("targetId")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "CDP Target.createTarget returned no targetId".to_string())?
+        .to_string();
+    let attached = cdp
+        .call(
+            "Target.attachToTarget",
+            serde_json::json!({ "targetId": target_id, "flatten": true }),
+            None,
+        )
+        .await?;
+    let session_id = attached
+        .get("sessionId")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "CDP Target.attachToTarget returned no sessionId".to_string())?
+        .to_string();
+    cdp.call(
+        "Page.navigate",
+        serde_json::json!({ "url": "https://open.spotify.com/" }),
+        Some(&session_id),
+    )
+    .await?;
+    let nav_deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        if let Ok(state) = cdp
+            .call(
+                "Runtime.evaluate",
+                serde_json::json!({
+                    "expression": "(location.hostname || '') + '|' + document.readyState",
+                    "returnByValue": true
+                }),
+                Some(&session_id),
+            )
+            .await
+        {
+            let val = state.pointer("/result/value").and_then(Value::as_str).unwrap_or("");
+            if let Some((h, ready)) = val.split_once('|') {
+                if h.contains("spotify.com") && ready != "loading" {
+                    break;
+                }
+            }
+        }
+        if Instant::now() >= nav_deadline {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    let evaluated = cdp
+        .call(
+            "Runtime.evaluate",
+            serde_json::json!({
+                "expression": SPOTIFY_HOME_CDP_SCRIPT,
+                "awaitPromise": true,
+                "returnByValue": true
+            }),
+            Some(&session_id),
+        )
+        .await?;
+    evaluated
+        .pointer("/result/value")
+        .cloned()
+        .ok_or_else(|| "CDP Runtime.evaluate returned no Spotify Home payload".to_string())
+}
+
+/// Fetch the user's personalized Spotify Home shelves (Daily Mixes, Discover Weekly,
+/// Recommended Radio, etc.) via an authenticated Obscura CDP session.
+pub async fn fetch_spotify_home_with_cookies(
+    app: &AppState,
+    cookies_path: &Path,
+) -> Result<Value, String> {
+    let _permit = app
+        .obscura_sem
+        .acquire()
+        .await
+        .map_err(|_| "Obscura worker unavailable".to_string())?;
+
+    let base_tmp = app.cfg.obscura_tmp_dir();
+    let storage = base_tmp.join(Uuid::new_v4().to_string());
+    std::fs::create_dir_all(&storage)
+        .map_err(|e| format!("Failed creating Obscura staging dir: {e}"))?;
+    let _cleanup = TempStorageGuard(storage.clone());
+    std::fs::copy(cookies_path, storage.join("cookies.json"))
+        .map_err(|e| format!("Failed staging Spotify cookies for Obscura: {e}"))?;
+
+    let ready_file = storage.join("obscura-ready.json");
+    let mut child = tokio::process::Command::new(&app.cfg.obscura_bin)
+        .arg("serve")
+        .arg("--stealth")
+        .arg("--storage-dir")
+        .arg(&storage)
+        .arg("--port")
+        .arg("0")
+        .arg("--ready-file")
+        .arg(&ready_file)
+        .arg("--quiet")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|e| format!("Failed to launch Obscura serve: {e}"))?;
+
+    let outcome = async {
+        let (host, port, ws_path) = wait_for_ready(&ready_file).await?;
+        tokio::time::timeout(
+            Duration::from_secs(45),
+            run_spotify_home_cdp(&host, port, &ws_path),
+        )
+        .await
+        .map_err(|_| "Spotify Home fetch timed out after 45s".to_string())?
+    }
+    .await;
+
+    let _ = child.kill().await;
+    let _ = child.wait().await;
+    outcome
+}
+
+const SPOTIFY_LYRICS_CDP_HOOK: &str = r##"(() => {
+  window.__hitoriToken = null;
+  const origFetch = window.fetch;
+  if (typeof origFetch === 'function') {
+    window.fetch = function(input, init) {
+      try {
+        const headers = (init && init.headers) || (input && input.headers);
+        let auth = null;
+        if (headers) {
+          if (typeof headers.get === 'function') {
+            auth = headers.get('authorization') || headers.get('Authorization');
+          } else if (Array.isArray(headers)) {
+            const pair = headers.find(([k]) => String(k).toLowerCase() === 'authorization');
+            if (pair) auth = pair[1];
+          } else {
+            auth = headers.authorization || headers.Authorization;
+          }
+        }
+        if (typeof auth === 'string' && auth.startsWith('Bearer ')) {
+          window.__hitoriToken = auth.slice(7);
+        }
+      } catch (_) {}
+      return origFetch.apply(this, arguments);
+    };
+  }
+})()"##;
+
+const SPOTIFY_LYRICS_CDP_SCRIPT: &str = r##"(() => {
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const QUERY = __QUERY_JSON__;
+  const KNOWN_ID = __TRACK_ID_JSON__;
+  const fmtLrcTime = (ms) => {
+    const total = Math.max(0, Number(ms) || 0);
+    const mins = Math.floor(total / 60000);
+    const secs = Math.floor((total % 60000) / 1000);
+    const cs = Math.floor((total % 1000) / 10);
+    return '[' + String(mins).padStart(2, '0') + ':' + String(secs).padStart(2, '0') + '.' + String(cs).padStart(2, '0') + ']';
+  };
+  return (async () => {
+    const deadline = Date.now() + 14000;
+    while (!window.__hitoriToken && Date.now() < deadline) {
+      await sleep(250);
+    }
+    const token = window.__hitoriToken;
+    if (!token) {
+      return { ok: false, error: 'Could not obtain Spotify session token; re-sync Spotify cookies in Settings.' };
+    }
+
+    let trackId = KNOWN_ID || null;
+    if (!trackId) {
+      const searchUrl = 'https://api.spotify.com/v1/search?type=track&limit=5&q=' + encodeURIComponent(QUERY);
+      const sResp = await fetch(searchUrl, {
+        headers: { Authorization: 'Bearer ' + token }
+      });
+      if (!sResp.ok) {
+        return { ok: false, error: 'Spotify track search failed (HTTP ' + sResp.status + ')' };
+      }
+      const sData = await sResp.json();
+      const first = sData && sData.tracks && Array.isArray(sData.tracks.items) ? sData.tracks.items[0] : null;
+      trackId = first && first.id ? String(first.id) : null;
+      if (!trackId) {
+        return { ok: false, error: 'No matching track found on Spotify' };
+      }
+    }
+
+    const lyrUrl = 'https://spclient.wg.spotify.com/color-lyrics/v2/track/' + encodeURIComponent(trackId) + '?format=json&vocalRemoval=false&market=from_token';
+    const lResp = await fetch(lyrUrl, {
+      headers: {
+        Authorization: 'Bearer ' + token,
+        'app-platform': 'WebPlayer'
+      }
+    });
+    if (lResp.status === 404) {
+      return { ok: false, error: 'Spotify has no lyrics for this track', trackId };
+    }
+    if (!lResp.ok) {
+      return { ok: false, error: 'Spotify lyrics request failed (HTTP ' + lResp.status + ')', trackId };
+    }
+    const data = await lResp.json();
+    const lyrics = data && data.lyrics;
+    const lines = lyrics && Array.isArray(lyrics.lines) ? lyrics.lines : [];
+    if (!lines.length) {
+      return { ok: false, error: 'Spotify returned empty lyrics', trackId };
+    }
+    const syncType = String(lyrics.syncType || '');
+    const plainLines = [];
+    const syncedLines = [];
+    for (const line of lines) {
+      const words = String((line && line.words) || '').trim();
+      if (!words) continue;
+      plainLines.push(words);
+      if (syncType === 'LINE_SYNCED' && line.startTimeMs !== undefined && line.startTimeMs !== null) {
+        syncedLines.push(fmtLrcTime(line.startTimeMs) + ' ' + words);
+      }
+    }
+    if (!plainLines.length && !syncedLines.length) {
+      return { ok: false, error: 'Spotify returned empty lyrics', trackId };
+    }
+    return {
+      ok: true,
+      trackId,
+      syncType,
+      synced: syncedLines.length ? syncedLines.join('\n') : null,
+      plain: plainLines.length ? plainLines.join('\n') : null
+    };
+  })();
+})()"##;
+
+async fn run_spotify_lyrics_cdp(
+    host: &str,
+    port: u16,
+    ws_path: &str,
+    query: &str,
+    track_id: Option<&str>,
+) -> Result<Value, String> {
+    let reader = ws_connect(host, port, ws_path).await?;
+    let mut cdp = CdpClient::new(reader);
+    let target = cdp
+        .call("Target.createTarget", serde_json::json!({ "url": "about:blank" }), None)
+        .await?;
+    let target_id = target
+        .get("targetId")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "CDP Target.createTarget returned no targetId".to_string())?
+        .to_string();
+    let attached = cdp
+        .call(
+            "Target.attachToTarget",
+            serde_json::json!({ "targetId": target_id, "flatten": true }),
+            None,
+        )
+        .await?;
+    let session_id = attached
+        .get("sessionId")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "CDP Target.attachToTarget returned no sessionId".to_string())?
+        .to_string();
+    let _ = cdp
+        .call(
+            "Page.addScriptToEvaluateOnNewDocument",
+            serde_json::json!({ "source": SPOTIFY_LYRICS_CDP_HOOK }),
+            Some(&session_id),
+        )
+        .await;
+    let nav_url = match track_id {
+        Some(id) => format!("https://open.spotify.com/track/{id}"),
+        None => "https://open.spotify.com/".to_string(),
+    };
+    cdp.call(
+        "Page.navigate",
+        serde_json::json!({ "url": nav_url }),
+        Some(&session_id),
+    )
+    .await?;
+    let nav_deadline = Instant::now() + Duration::from_secs(12);
+    loop {
+        if let Ok(state) = cdp
+            .call(
+                "Runtime.evaluate",
+                serde_json::json!({
+                    "expression": "(location.hostname || '') + '|' + document.readyState",
+                    "returnByValue": true
+                }),
+                Some(&session_id),
+            )
+            .await
+        {
+            let val = state.pointer("/result/value").and_then(Value::as_str).unwrap_or("");
+            if let Some((h, ready)) = val.split_once('|') {
+                if h.contains("spotify.com") && ready != "loading" {
+                    break;
+                }
+            }
+        }
+        if Instant::now() >= nav_deadline {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    let q_json = serde_json::to_string(query).unwrap_or_else(|_| "\"\"".to_string());
+    let id_json = serde_json::to_string(&track_id).unwrap_or_else(|_| "null".to_string());
+    let script = SPOTIFY_LYRICS_CDP_SCRIPT
+        .replace("__QUERY_JSON__", &q_json)
+        .replace("__TRACK_ID_JSON__", &id_json);
+    let evaluated = cdp
+        .call(
+            "Runtime.evaluate",
+            serde_json::json!({
+                "expression": script,
+                "awaitPromise": true,
+                "returnByValue": true
+            }),
+            Some(&session_id),
+        )
+        .await?;
+    evaluated
+        .pointer("/result/value")
+        .cloned()
+        .ok_or_else(|| "CDP Runtime.evaluate returned no Spotify lyrics payload".to_string())
+}
+
+/// Fetch synced/plain lyrics from Spotify's color-lyrics API using synced Spotify cookies via Obscura.
+pub async fn fetch_spotify_lyrics_with_cookies(
+    app: &AppState,
+    query: &str,
+    track_id: Option<&str>,
+    cookies_path: &Path,
+) -> Result<Value, String> {
+    let _permit = app
+        .obscura_sem
+        .acquire()
+        .await
+        .map_err(|_| "Obscura worker unavailable".to_string())?;
+
+    let base_tmp = app.cfg.obscura_tmp_dir();
+    let storage = base_tmp.join(Uuid::new_v4().to_string());
+    std::fs::create_dir_all(&storage)
+        .map_err(|e| format!("Failed creating Obscura staging dir: {e}"))?;
+    let _cleanup = TempStorageGuard(storage.clone());
+    std::fs::copy(cookies_path, storage.join("cookies.json"))
+        .map_err(|e| format!("Failed staging Spotify cookies for Obscura: {e}"))?;
+
+    let ready_file = storage.join("obscura-ready.json");
+    let mut child = tokio::process::Command::new(&app.cfg.obscura_bin)
+        .arg("serve")
+        .arg("--stealth")
+        .arg("--storage-dir")
+        .arg(&storage)
+        .arg("--port")
+        .arg("0")
+        .arg("--ready-file")
+        .arg(&ready_file)
+        .arg("--quiet")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|e| format!("Failed to launch Obscura serve: {e}"))?;
+
+    let outcome = async {
+        let (host, port, ws_path) = wait_for_ready(&ready_file).await?;
+        tokio::time::timeout(
+            Duration::from_secs(35),
+            run_spotify_lyrics_cdp(&host, port, &ws_path, query, track_id),
+        )
+        .await
+        .map_err(|_| "Spotify lyrics fetch timed out after 35s".to_string())?
+    }
+    .await;
+
+    let _ = child.kill().await;
+    let _ = child.wait().await;
+    outcome
+}
+
 async fn run_obscura_fetch(
     app: &AppState,
     url: &str,

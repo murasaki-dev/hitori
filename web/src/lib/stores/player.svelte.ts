@@ -1250,19 +1250,35 @@ class PlayerStore {
 		}
 	}
 
-	async refreshLyrics() {
+	async refreshLyrics(source: 'auto' | 'lrclib' | 'spotify' = 'auto') {
 		const track = this.current;
 		if (!track) return;
+		this.lyricsLoading = true;
 		try {
-			const result = await api.refreshLyrics(track.id);
+			const result = await api.refreshLyrics(track.id, source);
+			if (result.track) this.updateTrackMetadata(result.track);
 			if (result.found) {
 				await this.loadLyrics(track.id);
-				toast.success('Lyrics refreshed');
+				const label =
+					result.source === 'spotify'
+						? 'Spotify'
+						: result.source === 'lrclib'
+							? 'LRCLIB'
+							: 'source';
+				toast.success(`Lyrics updated from ${label}`);
 			} else {
-				toast.push('No lyrics found for this track');
+				const label =
+					source === 'spotify'
+						? 'Spotify'
+						: source === 'lrclib'
+							? 'LRCLIB'
+							: 'LRCLIB or Spotify';
+				toast.push(`No lyrics found from ${label}`);
 			}
 		} catch (error) {
 			toast.error(messageOf(error, 'Could not refresh lyrics'));
+		} finally {
+			this.lyricsLoading = false;
 		}
 	}
 

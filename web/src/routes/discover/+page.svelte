@@ -26,6 +26,7 @@
 		type PlaylistPreviewResponse,
 		type PlaylistPreviewTrack,
 		type Provider,
+		type SpotifyHomeResponse,
 		type ToolProbe,
 		type Track,
 		type WebSearchResult
@@ -43,6 +44,7 @@
 	type SourceFilter = 'all' | 'youtube' | 'spotify' | 'soundcloud';
 	type SearchType = 'tracks' | 'playlists';
 	type MobileTab = 'search' | 'downloads';
+	type DiscoverTab = 'search' | 'spotify';
 
 	const FORMATS: DownloadFormat[] = ['mp3', 'flac', 'opus', 'm4a', 'ogg', 'wav'];
 	const SOURCE_OPTIONS: { value: SourceFilter; label: string }[] = [
@@ -72,6 +74,10 @@
 	let pendingTrackLink = '';
 	let trackLookup = $state<'youtube' | 'spotify' | 'soundcloud' | null>(null);
 	let mobileTab = $state<MobileTab>('search');
+	let discoverTab = $state<DiscoverTab>('search');
+	let spotifyHome = $state<SpotifyHomeResponse | null>(null);
+	let spotifyHomeLoading = $state(false);
+	let spotifyHomeError = $state('');
 	let downloading = $state<string[]>([]);
 	let playlistUrl = $state('');
 	let preview = $state<PlaylistPreviewResponse | null>(null);
@@ -121,11 +127,17 @@
 			`${track.title} ${track.artist}`.toLowerCase().includes(needle)
 		);
 	});
+	function isPreviewTrackInLibrary(track: PlaylistPreviewTrack) {
+		if (track.existingTrackId != null) return true;
+		const job = previewJobFor(track);
+		return job?.status === 'completed' || job?.trackId != null;
+	}
+
 	const selectableVisiblePreviewTracks = $derived(
-		visiblePreviewTracks.filter((track) => track.existingTrackId == null)
+		visiblePreviewTracks.filter((track) => !isPreviewTrackInLibrary(track))
 	);
 	const selectedPreviewTracks = $derived(
-		previewTracks.filter((track) => track.existingTrackId == null && selectedPreviewUrls.includes(track.url))
+		previewTracks.filter((track) => !isPreviewTrackInLibrary(track) && selectedPreviewUrls.includes(track.url))
 	);
 	const allVisibleSelected = $derived(
 		selectableVisiblePreviewTracks.length > 0 &&
@@ -135,7 +147,11 @@
 		selectableVisiblePreviewTracks.some((track) => selectedPreviewUrls.includes(track.url))
 	);
 	const unqueuedPreviewTracks = $derived(
-		previewTracks.filter((track) => track.existingTrackId == null && !previewJobFor(track))
+		previewTracks.filter((track) => {
+			if (isPreviewTrackInLibrary(track)) return false;
+			const job = previewJobFor(track);
+			return !job || !isActiveJob(job);
+		})
 	);
 	const canQueueTracks = $derived(writable && !queueingPreview);
 	const previewTotal = $derived(previewDuration > 0 ? previewDuration : PREVIEW_SECONDS);
@@ -857,6 +873,30 @@
 		}
 	}
 
+	async function clearFailed() {
+		try {
+			const count = await downloadsStore.clearFailed();
+			if (count) toast.success(`Cleared ${count} failed download${count === 1 ? '' : 's'}`);
+		} catch (caught) {
+			toast.error(caught instanceof Error ? caught.message : 'Could not clear failed downloads');
+		}
+	}
+
+	function searchFailedJob(job: DownloadJob) {
+		const terms = [job.sourceArtist, job.sourceTitle]
+			.map((part) => (part || '').trim())
+			.filter(Boolean)
+			.join(' ');
+		if (!terms) return;
+		if (previewOpen) closePreview();
+		discoverTab = 'search';
+		mobileTab = 'search';
+		searchType = 'tracks';
+		source = 'all';
+		query = terms;
+		void submitSearch();
+	}
+
 	async function retryFailed() {
 		if (retryingFailed) return;
 		if (!writable) {
@@ -942,6 +982,28 @@
 		if (job.source === 'soundcloud') return 'jobthumb soundcloud';
 		return 'jobthumb spotify';
 	}
+
+	function selectDiscoverTab(tab: DiscoverTab) {
+		discoverTab = tab;
+		mobileTab = 'search';
+		if (tab === 'spotify' && !spotifyHome && !spotifyHomeLoading) {
+			void loadSpotifyHome(false);
+		}
+	}
+
+	async function loadSpotifyHome(refresh = false) {
+		if (spotifyHomeLoading) return;
+		spotifyHomeLoading = true;
+		spotifyHomeError = '';
+		try {
+			spotifyHome = await api.spotifyHome(refresh);
+		} catch (caught) {
+			spotifyHomeError =
+				caught instanceof Error ? caught.message : 'Could not load your Spotify Home feed';
+		} finally {
+			spotifyHomeLoading = false;
+		}
+	}
 </script>
 
 <div class="discovermasthead">
@@ -985,6 +1047,30 @@
 	</div>
 {/if}
 
+<div class="discover-top-tabs" role="tablist" aria-label="Discover mode">
+	<button
+		class="discover-toptab"
+		class:active={discoverTab === 'search'}
+		type="button"
+		role="tab"
+		aria-selected={discoverTab === 'search'}
+		onclick={() => selectDiscoverTab('search')}
+	>
+		<Search size={14} /> Search & Links
+	</button>
+	<button
+		class="discover-toptab spotify-tab"
+		class:active={discoverTab === 'spotify'}
+		type="button"
+		role="tab"
+		aria-selected={discoverTab === 'spotify'}
+		onclick={() => selectDiscoverTab('spotify')}
+	>
+		<Sparkles size={14} /> Spotify For You
+	</button>
+</div>
+
+{#if discoverTab === 'search'}
 <div class="discover-searchbar">
 	<div class="searchfield">
 		<Search size={16} />
@@ -1098,6 +1184,7 @@
 		unauthenticated, or up to 5,000 once Spotify cookies are synced in Settings.
 	</p>
 </form>
+{/if}
 
 <div class="discover-mobiletabs" role="tablist" aria-label="Discover panels">
 	<button
@@ -1266,8 +1353,9 @@
 					{:else}
 						<div class="previewlist" role="list">
 							{#each visiblePreviewTracks as track, index (track.url)}
-								{@const alreadyInLibrary = track.existingTrackId != null}
 								{@const job = previewJobFor(track)}
+								{@const alreadyInLibrary = isPreviewTrackInLibrary(track)}
+								{@const activeJob = job && isActiveJob(job) ? job : null}
 								{@const reason = previewTrackReason(track)}
 								{@const busy = downloadingTracks.includes(track.url)}
 								{@const previewing = previewingUrl === track.url}
@@ -1336,7 +1424,7 @@
 												class="outlined previewfallback"
 												type="button"
 												onclick={() => downloadPreviewTrack(track, true)}
-												disabled={busy || Boolean(job) || Boolean(previewTrackReason(track, true))}
+												disabled={busy || Boolean(activeJob) || Boolean(previewTrackReason(track, true))}
 												aria-label={`Download ${track.title} via yt-dlp`}
 												title={previewTrackReason(track, true) ||
 													'Download via yt-dlp fallback if spotDL hits Spotify rate limits'}
@@ -1346,9 +1434,9 @@
 										{/if}
 										{#if alreadyInLibrary}
 											<span class="pill">Already in library</span>
-										{:else if job}
+										{:else if activeJob}
 											<button class="tonal queued" type="button" disabled>
-												{job.status === 'queued' ? 'Queued' : 'Downloading…'}
+												{activeJob.status === 'queued' ? 'Queued' : 'Downloading…'}
 											</button>
 										{:else}
 											<button
@@ -1372,6 +1460,132 @@
 							{/each}
 						</div>
 					{/if}
+				{/if}
+			</div>
+		{:else if discoverTab === 'spotify'}
+			<div class="sp-home">
+				<div class="sp-home-head">
+					<div>
+						<span class="sp-eyebrow">SPOTIFY HOME</span>
+						<h2>
+							{spotifyHome?.profileName ? `Made for ${spotifyHome.profileName}` : 'Daily Mixes & Recommended Radio'}
+						</h2>
+						<p class="muted">
+							Pulled from your Spotify profile via Obscura. Click any mix or radio to preview tracks and download missing songs.
+						</p>
+					</div>
+					<div class="sp-home-actions">
+						<button
+							class="outlined"
+							type="button"
+							onclick={() => loadSpotifyHome(true)}
+							disabled={spotifyHomeLoading}
+						>
+							<RefreshCw size={13} class={spotifyHomeLoading ? 'spin' : ''} />
+							{spotifyHomeLoading ? 'Loading…' : 'Refresh'}
+						</button>
+					</div>
+				</div>
+
+				{#if spotifyHomeLoading && !spotifyHome}
+					<div class="emptystate sp-loading">
+						<Loader2 size={24} class="spin" />
+						<strong>Loading your Spotify Home…</strong>
+						<span>Fetching your Daily Mixes, Discover Weekly, and Recommended Radio using your synced Spotify cookies.</span>
+					</div>
+				{:else if spotifyHomeError}
+					<div class="notice" role="alert">
+						<AlertTriangle size={15} />
+						<span>{spotifyHomeError}</span>
+						<button class="textbtn" type="button" onclick={() => loadSpotifyHome(true)} style="margin-left:auto">
+							<RefreshCw size={12} /> Retry
+						</button>
+					</div>
+				{:else if spotifyHome && !spotifyHome.configured}
+					<div class="emptystate">
+						<Sparkles size={24} />
+						<strong>Connect your Spotify cookies</strong>
+						<span>
+							Upload your Spotify browser cookies in Settings so Hitori can load your personalized Daily Mixes, Discover Weekly, and Recommended Radio playlists.
+						</span>
+						<button class="filled" type="button" onclick={() => goto('/settings?tab=general')}>
+							Open Spotify Cookie Settings
+						</button>
+					</div>
+				{:else if spotifyHome && (spotifyHome.shortcuts.length || spotifyHome.sections.length)}
+					{#if !spotifyHome.authenticated}
+						<div class="notice slim" style="margin-bottom:14px">
+							<AlertTriangle size={14} />
+							<span>
+								Spotify cookies appear expired or signed out — showing public playlists. Re-sync your Spotify cookies in
+								<a href="/settings?tab=general">Settings</a> for personalized Daily Mixes.
+							</span>
+						</div>
+					{/if}
+
+					{#if spotifyHome.shortcuts.length}
+						<div class="sp-shortcuts">
+							{#each spotifyHome.shortcuts as item (item.id)}
+								<button
+									class="sp-shortcut"
+									type="button"
+									onclick={() => loadPlaylistPreview(item.url)}
+								>
+									<div class="sp-shortcut-art">
+										{#if item.thumbnailUrl}
+											<Cover src={item.thumbnailUrl} alt="" cls="coverfill" />
+										{:else}
+											<ListMusic size={20} />
+										{/if}
+									</div>
+									<span class="sp-shortcut-title">{item.title}</span>
+									<span class="sp-shortcut-play" aria-hidden="true"><Download size={14} /></span>
+								</button>
+							{/each}
+						</div>
+					{/if}
+
+					{#each spotifyHome.sections as section (section.title)}
+						<div class="sp-shelf">
+							<div class="sp-shelf-head">
+								<h3>{section.title}</h3>
+								<span class="muted">{section.items.length} playlists</span>
+							</div>
+							<div class="sp-row">
+								{#each section.items as card (card.id)}
+									<button
+										class="sp-card"
+										type="button"
+										onclick={() => loadPlaylistPreview(card.url)}
+									>
+										<div class="sp-card-art">
+											{#if card.thumbnailUrl}
+												<Cover src={card.thumbnailUrl} alt={card.title} cls="coverfill" />
+											{:else}
+												<div class="sp-card-fallback"><ListMusic size={28} /></div>
+											{/if}
+											<span class="sp-card-fab" aria-hidden="true">
+												<Download size={15} />
+											</span>
+										</div>
+										<strong class="sp-card-title">{card.title}</strong>
+										{#if card.subtitle}
+											<small class="sp-card-sub muted">{card.subtitle}</small>
+										{/if}
+									</button>
+								{/each}
+							</div>
+						</div>
+					{/each}
+				{:else}
+					<div class="emptystate">
+						<Compass size={24} />
+						<strong>No Spotify playlists found yet</strong>
+						<span>Try refreshing, or verify your Spotify cookies in Settings.</span>
+						<button class="tonal" type="button" onclick={() => loadSpotifyHome(true)}>
+							<RefreshCw size={13} /> Refresh Spotify Home
+						</button>
+					</div>
 				{/if}
 			</div>
 		{:else}
@@ -1614,6 +1828,14 @@
 							{/if}
 							Retry failed ({failedDownloads})
 						</button>
+						<button
+							class="textbtn"
+							type="button"
+							onclick={clearFailed}
+							title="Remove all failed downloads from the queue"
+						>
+							Clear failed
+						</button>
 					{/if}
 					{#if queuedDownloads > 0}
 						<button
@@ -1721,6 +1943,15 @@
 										}
 									>
 										<RefreshCw size={12} /> Retry
+									</button>
+									<button
+										class="outlined"
+										type="button"
+										onclick={() => searchFailedJob(job)}
+										disabled={!canSearch}
+										title="Search manually for an alternative download"
+									>
+										<Search size={12} /> Search
 									</button>
 								</div>
 							{/if}
@@ -1853,5 +2084,231 @@
 		color: #a83c00;
 		background: rgb(168 60 0 / 0.08);
 		border-color: rgb(168 60 0 / 0.26);
+	}
+
+	/* Discover top mode tabs & Spotify Home view */
+	.discover-top-tabs {
+		display: flex;
+		gap: 8px;
+		margin-bottom: 14px;
+		border-bottom: 1px solid var(--line);
+		padding-bottom: 10px;
+	}
+	.discover-toptab {
+		display: inline-flex;
+		align-items: center;
+		gap: 7px;
+		padding: 8px 14px;
+		border-radius: 999px;
+		font-size: 13px;
+		font-weight: 600;
+		color: var(--muted);
+		background: var(--surface);
+		border: 1px solid var(--line);
+	}
+	.discover-toptab:hover {
+		color: var(--text);
+		border-color: var(--line-strong);
+	}
+	.discover-toptab.active {
+		color: var(--on-accent);
+		background: var(--accent);
+		border-color: var(--accent);
+	}
+	.discover-toptab.spotify-tab.active {
+		background: #1db954;
+		border-color: #1db954;
+		color: #09170d;
+	}
+
+	.sp-home {
+		display: flex;
+		flex-direction: column;
+		gap: 20px;
+	}
+	.sp-home-head {
+		display: flex;
+		align-items: flex-start;
+		justify-content: space-between;
+		gap: 14px;
+		flex-wrap: wrap;
+		padding: 18px 20px;
+		border-radius: 16px;
+		border: 1px solid color-mix(in srgb, #1db954 35%, var(--line));
+		background: linear-gradient(
+			135deg,
+			color-mix(in srgb, #1db954 18%, var(--surface)) 0%,
+			var(--surface) 70%
+		);
+	}
+	.sp-eyebrow {
+		display: inline-block;
+		font-size: 10.5px;
+		font-weight: 800;
+		letter-spacing: 0.1em;
+		color: #1db954;
+		margin-bottom: 4px;
+	}
+	.sp-home-head h2 {
+		margin: 0 0 4px;
+		font-size: 1.35rem;
+	}
+	.sp-home-head p {
+		margin: 0;
+		font-size: 12.5px;
+		max-width: 60ch;
+	}
+	.sp-shortcuts {
+		display: grid;
+		grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+		gap: 10px;
+	}
+	.sp-shortcut {
+		display: flex;
+		align-items: center;
+		gap: 12px;
+		padding: 0 12px 0 0;
+		border-radius: 8px;
+		overflow: hidden;
+		background: var(--surface-high);
+		border: 1px solid var(--line);
+		text-align: left;
+		transition: background-color 0.15s ease, border-color 0.15s ease;
+	}
+	.sp-shortcut:hover {
+		background: var(--surface-highest);
+		border-color: color-mix(in srgb, #1db954 45%, var(--line));
+	}
+	.sp-shortcut-art {
+		width: 56px;
+		height: 56px;
+		flex-shrink: 0;
+		background: var(--surface);
+		display: grid;
+		place-items: center;
+		color: var(--muted);
+	}
+	.sp-shortcut-title {
+		flex: 1;
+		min-width: 0;
+		font-weight: 700;
+		font-size: 13px;
+		overflow: hidden;
+		text-overflow: ellipsis;
+		display: -webkit-box;
+		-webkit-line-clamp: 2;
+		-webkit-box-orient: vertical;
+	}
+	.sp-shortcut-play {
+		width: 32px;
+		height: 32px;
+		border-radius: 999px;
+		background: #1db954;
+		color: #09170d;
+		display: grid;
+		place-items: center;
+		opacity: 0;
+		transform: translateY(2px);
+		transition: opacity 0.15s ease, transform 0.15s ease;
+		flex-shrink: 0;
+	}
+	.sp-shortcut:hover .sp-shortcut-play {
+		opacity: 1;
+		transform: translateY(0);
+	}
+
+	.sp-shelf {
+		display: flex;
+		flex-direction: column;
+		gap: 10px;
+	}
+	.sp-shelf-head {
+		display: flex;
+		align-items: baseline;
+		justify-content: space-between;
+		gap: 10px;
+	}
+	.sp-shelf-head h3 {
+		margin: 0;
+		font-size: 1.15rem;
+	}
+	.sp-shelf-head span {
+		font-size: 11.5px;
+	}
+	.sp-row {
+		display: flex;
+		gap: 14px;
+		overflow-x: auto;
+		padding: 4px 2px 10px;
+		scroll-snap-type: x proximity;
+		scrollbar-width: thin;
+	}
+	.sp-card {
+		flex: 0 0 172px;
+		scroll-snap-align: start;
+		display: flex;
+		flex-direction: column;
+		gap: 8px;
+		padding: 10px;
+		border-radius: 12px;
+		background: var(--surface);
+		border: 1px solid var(--line);
+		text-align: left;
+		transition: background-color 0.15s ease, transform 0.15s ease, border-color 0.15s ease;
+	}
+	.sp-card:hover {
+		background: var(--surface-high);
+		border-color: color-mix(in srgb, #1db954 45%, var(--line));
+		transform: translateY(-2px);
+	}
+	.sp-card-art {
+		position: relative;
+		width: 100%;
+		aspect-ratio: 1 / 1;
+		border-radius: 8px;
+		overflow: hidden;
+		background: var(--surface-high);
+	}
+	.sp-card-fallback {
+		width: 100%;
+		height: 100%;
+		display: grid;
+		place-items: center;
+		color: var(--muted);
+	}
+	.sp-card-fab {
+		position: absolute;
+		right: 8px;
+		bottom: 8px;
+		width: 38px;
+		height: 38px;
+		border-radius: 999px;
+		background: #1db954;
+		color: #09170d;
+		display: grid;
+		place-items: center;
+		box-shadow: 0 6px 16px rgb(0 0 0 / 0.45);
+		opacity: 0;
+		transform: translateY(6px);
+		transition: opacity 0.16s ease, transform 0.16s ease;
+	}
+	.sp-card:hover .sp-card-fab {
+		opacity: 1;
+		transform: translateY(0);
+	}
+	.sp-card-title {
+		font-size: 13px;
+		line-height: 1.3;
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
+	}
+	.sp-card-sub {
+		font-size: 11px;
+		line-height: 1.35;
+		display: -webkit-box;
+		-webkit-line-clamp: 2;
+		-webkit-box-orient: vertical;
+		overflow: hidden;
 	}
 </style>

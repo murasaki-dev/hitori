@@ -6,11 +6,11 @@ use crate::{
     state::AppState,
 };
 use axum::{
-    extract::{Path, State},
+    extract::{Path, Query, State},
     Json,
 };
 use serde_json::{json, Value};
-use std::time::Duration;
+use std::{collections::HashMap, time::Duration};
 
 type Lyrics = (Option<String>, Option<String>);
 
@@ -401,13 +401,98 @@ fn load_key(app: &AppState, id: i64) -> ApiResult<TrackKey> {
     )?)
 }
 
+fn has_spotify_auth_cookies(app: &AppState) -> bool {
+    let path = app.cfg.spotify_cookies_path();
+    std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .and_then(|v| v.as_array().cloned())
+        .is_some_and(|arr| {
+            arr.iter().any(|c| {
+                c.get("name").and_then(Value::as_str) == Some("sp_dc")
+                    && c.get("value")
+                        .and_then(Value::as_str)
+                        .is_some_and(|v| !v.trim().is_empty())
+            })
+        })
+}
+
+fn known_spotify_track_id(app: &AppState, track_id: i64) -> Option<String> {
+    let conn = app.db.lock().unwrap();
+    let url: Option<String> = conn
+        .query_row(
+            "SELECT source_url FROM download_jobs WHERE track_id = ?1 AND source = 'spotify' ORDER BY created_at DESC LIMIT 1",
+            [track_id],
+            |r| r.get(0),
+        )
+        .ok();
+    let raw = url?;
+    let id = raw.strip_prefix("https://open.spotify.com/track/")?;
+    let clean = id.split(['?', '#']).next().unwrap_or(id);
+    crate::obscura::valid_spotify_id(clean).then(|| clean.to_string())
+}
+
+async fn fetch_spotify_lyrics(
+    app: &AppState,
+    track_id: i64,
+    title: &str,
+    artist: &str,
+) -> Result<Lyrics, String> {
+    if !has_spotify_auth_cookies(app) {
+        return Err("Spotify cookies are not synced (configure them in Settings → General)".into());
+    }
+    let query = if artist.is_empty() || artist.eq_ignore_ascii_case("Unknown Artist") {
+        title.to_string()
+    } else {
+        format!("{artist} {title}")
+    };
+    let known = known_spotify_track_id(app, track_id);
+    let val = crate::obscura::fetch_spotify_lyrics_with_cookies(
+        app,
+        &query,
+        known.as_deref(),
+        &app.cfg.spotify_cookies_path(),
+    )
+    .await?;
+    if !val.get("ok").and_then(Value::as_bool).unwrap_or(false) {
+        let msg = val
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("Spotify returned no lyrics for this track");
+        return Err(msg.to_string());
+    }
+    let synced = str_field(&val, "synced");
+    let plain = str_field(&val, "plain")
+        .or_else(|| synced.as_deref().map(crate::scanner::strip_timestamps));
+    if synced.is_none() && plain.is_none() {
+        return Err("Spotify returned empty lyrics".into());
+    }
+    Ok((synced, plain))
+}
+
 /// Fetch lyrics for a track. `force` overwrites existing lyrics (including manual).
 pub async fn refresh_lyrics(app: &AppState, id: i64, force: bool) -> ApiResult<bool> {
+    Ok(refresh_lyrics_from(app, id, force, "auto").await?.is_some())
+}
+
+/// Fetch lyrics using a chosen provider: `"auto"` (LRCLIB with Spotify fallback), `"lrclib"`, or `"spotify"`.
+/// Returns `Ok(Some(source_name))` when lyrics were updated, or `Ok(None)` when none were found.
+pub async fn refresh_lyrics_from(
+    app: &AppState,
+    id: i64,
+    force: bool,
+    source: &str,
+) -> ApiResult<Option<&'static str>> {
+    let source = match source.trim().to_ascii_lowercase().as_str() {
+        "lrclib" => "lrclib",
+        "spotify" => "spotify",
+        _ => "auto",
+    };
     let key = load_key(app, id)?;
     if !force {
         let conn = app.db.lock().unwrap();
-        if !crate::providers::is_enabled(&conn, "lrclib") {
-            return Ok(false);
+        if !crate::providers::is_enabled(&conn, "lrclib") && !has_spotify_auth_cookies(app) {
+            return Ok(None);
         }
         let has: bool = conn.query_row(
             "SELECT lyrics_source IS NOT NULL FROM tracks WHERE id=?1",
@@ -415,22 +500,55 @@ pub async fn refresh_lyrics(app: &AppState, id: i64, force: bool) -> ApiResult<b
             |r| r.get(0),
         )?;
         if has {
-            return Ok(false);
+            return Ok(None);
         }
     }
-    let found = fetch_lyrics(app, &key.title, &key.artist, &key.album, key.duration).await;
+
+    let mut chosen: Option<(Lyrics, &'static str)> = None;
+
+    if source == "spotify" {
+        match fetch_spotify_lyrics(app, id, &key.title, &key.artist).await {
+            Ok(lyrics) => chosen = Some((lyrics, "spotify")),
+            Err(err) => {
+                if force {
+                    return Err(crate::error::ApiError::unavailable(err));
+                }
+                tracing::debug!("spotify lyrics failed for {id}: {err}");
+            }
+        }
+    } else {
+        let lrclib = fetch_lyrics(app, &key.title, &key.artist, &key.album, key.duration).await;
+        let has_synced = lrclib.as_ref().is_some_and(|(s, _)| s.is_some());
+        if let Some(lyrics) = lrclib {
+            chosen = Some((lyrics, "lrclib"));
+        }
+        // In "auto" mode, fall back to Spotify when LRCLIB has no synced lyrics and Spotify cookies exist.
+        if source == "auto" && !has_synced && has_spotify_auth_cookies(app) {
+            match fetch_spotify_lyrics(app, id, &key.title, &key.artist).await {
+                Ok(sp_lyrics) => {
+                    if sp_lyrics.0.is_some() || chosen.is_none() {
+                        chosen = Some((sp_lyrics, "spotify"));
+                    }
+                }
+                Err(err) => {
+                    tracing::debug!("spotify lyrics fallback failed for {id}: {err}");
+                }
+            }
+        }
+    }
+
     let conn = app.db.lock().unwrap();
-    match found {
-        Some((synced, plain)) => {
+    match chosen {
+        Some(((synced, plain), src_label)) => {
             conn.execute(
-                "UPDATE tracks SET lyrics_synced=?1, lyrics_plain=?2, lyrics_source='lrclib', lyrics_checked_at=?3 WHERE id=?4",
-                rusqlite::params![synced, plain, now_secs(), id],
+                "UPDATE tracks SET lyrics_synced=?1, lyrics_plain=?2, lyrics_source=?3, lyrics_checked_at=?4 WHERE id=?5",
+                rusqlite::params![synced, plain, src_label, now_secs(), id],
             )?;
-            Ok(true)
+            Ok(Some(src_label))
         }
         None => {
             conn.execute("UPDATE tracks SET lyrics_checked_at=?1 WHERE id=?2", rusqlite::params![now_secs(), id])?;
-            Ok(false)
+            Ok(None)
         }
     }
 }
@@ -471,10 +589,19 @@ impl TrackKey {
     }
 }
 
-pub async fn refresh_lyrics_handler(State(app): State<AppState>, Path(id): Path<i64>) -> ApiResult<Json<Value>> {
-    let found = refresh_lyrics(&app, id, true).await?;
+pub async fn refresh_lyrics_handler(
+    State(app): State<AppState>,
+    Path(id): Path<i64>,
+    Query(q): Query<HashMap<String, String>>,
+) -> ApiResult<Json<Value>> {
+    let requested = q.get("source").map(String::as_str).unwrap_or("auto");
+    let source = refresh_lyrics_from(&app, id, true, requested).await?;
     let conn = app.db.lock().unwrap();
-    Ok(Json(json!({ "found": found, "track": crate::models::get_track(&conn, id)? })))
+    Ok(Json(json!({
+        "found": source.is_some(),
+        "source": source,
+        "track": crate::models::get_track(&conn, id)?
+    })))
 }
 
 pub async fn refresh_artwork_handler(State(app): State<AppState>, Path(id): Path<i64>) -> ApiResult<Json<Value>> {

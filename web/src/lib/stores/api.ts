@@ -754,6 +754,29 @@ export interface WebSearchResponse {
 	results: WebSearchResult[];
 }
 
+export interface SpotifyHomeCard {
+	id: string;
+	url: string;
+	title: string;
+	subtitle: string;
+	thumbnailUrl: string | null;
+}
+
+export interface SpotifyHomeSection {
+	title: string;
+	items: SpotifyHomeCard[];
+}
+
+export interface SpotifyHomeResponse {
+	configured: boolean;
+	authenticated: boolean;
+	profileName: string | null;
+	shortcuts: SpotifyHomeCard[];
+	sections: SpotifyHomeSection[];
+	cached: boolean;
+	fetchedAt: number | null;
+}
+
 /** Guest room wallpaper descriptor from the room state. */
 export interface GuestWallpaper {
 	kind: 'upload' | 'external' | 'none';
@@ -1156,8 +1179,11 @@ export const api = {
 	lyrics: (id: number) => request<Lyrics>(`/api/tracks/${id}/lyrics`),
 	setLyrics: (id: number, text: string) =>
 		request<Lyrics>(`/api/tracks/${id}/lyrics`, jsonBody('PUT', { text })),
-	refreshLyrics: (id: number) =>
-		request<{ found: boolean; track: Track }>(`/api/tracks/${id}/refresh/lyrics`, { method: 'POST' }),
+	refreshLyrics: (id: number, source: 'auto' | 'lrclib' | 'spotify' = 'auto') =>
+		request<{ found: boolean; source?: string | null; track: Track }>(
+			`/api/tracks/${id}/refresh/lyrics?source=${encodeURIComponent(source)}`,
+			{ method: 'POST' }
+		),
 	romaji: (text: string) =>
 		request<{ text: string }>('/api/lyrics/romaji', jsonBody('POST', { text })),
 	translateLyrics: (text: string, trackId?: number) =>
@@ -1476,6 +1502,8 @@ export const api = {
 				type: params.type
 			})}`
 		),
+	spotifyHome: (refresh = false) =>
+		request<SpotifyHomeResponse>(`/api/discover/spotify-home${refresh ? '?refresh=1' : ''}`),
 	downloads: () => request<DownloadsResponse>('/api/downloads'),
 	download: (body: DownloadRequest) => request<{ job: DownloadJob }>('/api/downloads', jsonBody('POST', body)),
 	previewPlaylist: (url: string) =>

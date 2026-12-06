@@ -82,6 +82,18 @@
 	let marquee = $state(false);
 	let shift = $state(0);
 	let marqueeDuration = $state(16);
+	let lyricsSourceChoice = $state<'auto' | 'lrclib' | 'spotify'>('auto');
+
+	const lyricsSourceLabel = $derived.by(() => {
+		const src = player.lyrics?.source?.trim().toLowerCase();
+		if (!src) return '';
+		if (src === 'spotify') return 'Spotify';
+		if (src === 'lrclib') return 'LRCLIB';
+		if (src === 'embedded') return 'Embedded';
+		if (src === 'manual') return 'Manual';
+		if (src === 'sidecar') return 'Sidecar';
+		return src;
+	});
 
 	const displayTrack = $derived(player.current ?? player.lastTrack);
 	const logo = $derived(appearanceStore.value.logoUrl || '/logo.svg');
@@ -1135,17 +1147,33 @@
 							</button>
 							<span class="nptabspacer"></span>
 							{#if player.sheetTab === 'lyrics'}
-								<button class="textbtn" type="button" onclick={openLyricsEdit} title="Edit lyrics">
-									<Pencil size={13} /> Edit
-								</button>
+								{#if lyricsSourceLabel}
+									<span class="lyricssourcebadge" title={`Current lyrics source: ${lyricsSourceLabel}`}>
+										{lyricsSourceLabel}
+									</span>
+								{/if}
+								<select
+									class="lyricssource"
+									aria-label="Lyrics download source"
+									title="Choose where to download lyrics from"
+									bind:value={lyricsSourceChoice}
+									disabled={player.lyricsLoading}
+								>
+									<option value="auto">Auto</option>
+									<option value="lrclib">LRCLIB</option>
+									<option value="spotify">Spotify</option>
+								</select>
 								<button
 									class="textbtn"
 									type="button"
-									onclick={() => player.refreshLyrics()}
+									onclick={() => player.refreshLyrics(lyricsSourceChoice)}
 									disabled={player.lyricsLoading}
-									title="Refresh lyrics"
+									title="Redownload lyrics from selected source"
 								>
-									<RefreshCw size={13} class={player.lyricsLoading ? 'spin' : ''} /> Refresh
+									<RefreshCw size={13} class={player.lyricsLoading ? 'spin' : ''} /> Redownload
+								</button>
+								<button class="textbtn" type="button" onclick={openLyricsEdit} title="Edit lyrics">
+									<Pencil size={13} /> Edit
 								</button>
 							{/if}
 						</div>
@@ -1215,7 +1243,22 @@
 									<Music2 size={22} />
 									<span>No lyrics embedded or matched</span>
 									<div class="actions">
-										<button class="tonal" type="button" onclick={() => player.refreshLyrics()}>
+										<select
+											class="lyricssource"
+											aria-label="Lyrics download source"
+											bind:value={lyricsSourceChoice}
+											disabled={player.lyricsLoading}
+										>
+											<option value="auto">Auto (LRCLIB → Spotify)</option>
+											<option value="lrclib">LRCLIB</option>
+											<option value="spotify">Spotify</option>
+										</select>
+										<button
+											class="tonal"
+											type="button"
+											onclick={() => player.refreshLyrics(lyricsSourceChoice)}
+											disabled={player.lyricsLoading}
+										>
 											<RefreshCw size={13} /> Search lyrics
 										</button>
 										<button class="outlined" type="button" onclick={openLyricsEdit}>
@@ -1536,6 +1579,41 @@
 		background: color-mix(in srgb, var(--accent) 16%, transparent);
 		border-color: color-mix(in srgb, var(--accent) 35%, transparent);
 		color: var(--accent);
+	}
+
+	.lyricssourcebadge {
+		display: inline-flex;
+		align-items: center;
+		padding: 2px 7px;
+		border-radius: 999px;
+		background: color-mix(in srgb, var(--text) 7%, transparent);
+		border: 1px solid color-mix(in srgb, var(--line) 80%, transparent);
+		color: var(--muted);
+		font-size: 9.5px;
+		font-weight: 600;
+		letter-spacing: 0.2px;
+	}
+
+	.lyricssource {
+		height: 24px;
+		padding: 0 7px;
+		border-radius: 7px;
+		border: 1px solid color-mix(in srgb, var(--line) 85%, transparent);
+		background: color-mix(in srgb, var(--surface) 90%, var(--text) 6%);
+		color: var(--text);
+		font-size: 10.5px;
+		font-weight: 500;
+		cursor: pointer;
+	}
+
+	.lyricssource:focus-visible {
+		outline: 1.5px solid var(--accent);
+		outline-offset: 1px;
+	}
+
+	.lyricssource:disabled {
+		opacity: 0.55;
+		cursor: default;
 	}
 
 	.romajispin {

@@ -56,6 +56,10 @@ class DownloadsStore {
 		return this.jobs.filter((job) => job.status === 'completed');
 	}
 
+	get failedJobs() {
+		return this.jobs.filter((job) => job.status === 'failed');
+	}
+
 	get hasFinished() {
 		return this.finishedCount > 0;
 	}
@@ -119,8 +123,8 @@ class DownloadsStore {
 		return job;
 	}
 
-	retry(job: DownloadJob, format: DownloadFormat, options: { autoMatch: boolean; writeFileTags: boolean; organizeFile: boolean }) {
-		return this.enqueue({
+	async retry(job: DownloadJob, format: DownloadFormat, options: { autoMatch: boolean; writeFileTags: boolean; organizeFile: boolean }) {
+		const created = await this.enqueue({
 			source: job.source,
 			url: job.sourceUrl,
 			title: job.sourceTitle,
@@ -133,6 +137,10 @@ class DownloadsStore {
 			writeFileTags: options.writeFileTags,
 			organizeFile: options.organizeFile
 		});
+		if (job.id !== created.id) {
+			void this.dismiss(job.id);
+		}
+		return created;
 	}
 
 	async dismiss(id: string): Promise<boolean> {
@@ -152,6 +160,21 @@ class DownloadsStore {
 
 	async clearFinished(): Promise<number> {
 		const ids = this.completedJobs.map((job) => job.id);
+		if (!ids.length) return 0;
+		const results = await Promise.allSettled(ids.map((id) => api.dismissDownload(id)));
+		const deleted = new Set<string>();
+		results.forEach((result, index) => {
+			if (result.status === 'fulfilled') deleted.add(ids[index]);
+		});
+		this.jobs = this.jobs.filter((job) => !deleted.has(job.id));
+		this.counts = null;
+		for (const id of deleted) this.#known.delete(id);
+		if (!this.activeCount) this.stopPolling();
+		return deleted.size;
+	}
+
+	async clearFailed(): Promise<number> {
+		const ids = this.failedJobs.map((job) => job.id);
 		if (!ids.length) return 0;
 		const results = await Promise.allSettled(ids.map((id) => api.dismissDownload(id)));
 		const deleted = new Set<string>();
