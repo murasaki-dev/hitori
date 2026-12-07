@@ -93,6 +93,18 @@ export interface Lyrics {
 	source: string | null;
 }
 
+export interface LyricsSearchResult {
+	id: string;
+	source: 'lrclib' | 'netease' | 'lyricsify' | string;
+	title: string;
+	artist: string;
+	album: string;
+	durationSecs: number | null;
+	hasSynced: boolean;
+	synced: string | null;
+	plain: string | null;
+}
+
 export interface PlaylistSummary {
 	id: number;
 	name: string;
@@ -1179,7 +1191,18 @@ export const api = {
 	lyrics: (id: number) => request<Lyrics>(`/api/tracks/${id}/lyrics`),
 	setLyrics: (id: number, text: string) =>
 		request<Lyrics>(`/api/tracks/${id}/lyrics`, jsonBody('PUT', { text })),
-	refreshLyrics: (id: number, source: 'auto' | 'lrclib' | 'spotify' = 'auto') =>
+	applyLyrics: (
+		id: number,
+		payload: { synced?: string | null; plain?: string | null; source?: string }
+	) => request<Lyrics>(`/api/tracks/${id}/lyrics`, jsonBody('PUT', payload)),
+	searchLyrics: (q: string, source: 'all' | 'lrclib' | 'netease' | 'lyricsify' = 'all') =>
+		request<{ results: LyricsSearchResult[] }>(
+			`/api/lyrics/search?q=${encodeURIComponent(q)}&source=${encodeURIComponent(source)}`
+		),
+	refreshLyrics: (
+		id: number,
+		source: 'auto' | 'lrclib' | 'netease' | 'lyricsify' | 'spotify' = 'auto'
+	) =>
 		request<{ found: boolean; source?: string | null; track: Track }>(
 			`/api/tracks/${id}/refresh/lyrics?source=${encodeURIComponent(source)}`,
 			{ method: 'POST' }
@@ -1322,6 +1345,11 @@ export const api = {
 	playlists: () => request<{ playlists: PlaylistSummary[] }>('/api/playlists'),
 	trackPlaylists: (trackId: number) =>
 		request<{ trackId: number; playlists: TrackPlaylistMembership[] }>(`/api/tracks/${trackId}/playlists`),
+	saveForLater: (trackId: number) =>
+		request<{ trackId: number; playlistId: number; playlistName: string; saved: boolean }>(
+			`/api/tracks/${trackId}/save-for-later`,
+			{ method: 'POST' }
+		),
 	playlist: (id: number) => request<PlaylistDetail>(`/api/playlists/${id}`),
 	automaticPlaylistStatus: () => request<AutomaticPlaylistStatus>('/api/automatic-playlists/status'),
 	generateAutomaticPlaylist: (body: AutomaticPlaylistRequest) =>

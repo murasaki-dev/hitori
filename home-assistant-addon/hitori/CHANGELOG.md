@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.3.12
+
+- Relax automatic lyrics matching by falling back to LRCLIB's fuzzy `?q=` search with cleaned titles (stripping `(feat. ...)`, `[...]`, `【...】`, version tags) and primary artist names — and apply the same cleaning to NetEase and Lyricsify lookups.
+- Add a **Search** button & manual text lyrics search modal in the Lyrics panel so you can type any query (e.g. Japanese, romaji, or simplified title), filter by provider (`All`, `LRCLIB`, `NetEase`, `Lyricsify`), preview the synced/plain results, and apply the exact match you want in one click.
+
+## 0.3.11
+
+- Fix embedded PostgreSQL taking 90+ seconds in crash-recovery `fsync` on restart and causing AudioMuse-AI to be skipped:
+  - Use clean `pg_ctl -m fast stop` on shutdown (falling back to `-m immediate` only on timeout) so restarts don't trigger crash recovery.
+  - Enable `recovery_init_sync_method = syncfs` in `postgresql.auto.conf` so recovery syncs in ~1s even after an unexpected power loss.
+  - Increase startup readiness wait to 90s with non-blocking `pg_ctl -W start`.
+
+## 0.3.10
+
+- Add a quick **Save for later** bookmark button (in the Now Playing bar, expanded player, Recent Plays, and track context menus) that toggles tracks in an auto-created **Saved for Later** playlist for manual review.
+- Add direct **Edit metadata** and full track actions (lyrics, playlists, match, tags, Save for Later) to **Recent plays** and **Top tracks** on the Stats page, **Playlists**, and the **Now Playing / Lyrics** panel.
+- Add **NetEase Cloud Music** (strong Japanese/Anime/Asian synced LRC coverage) and **Lyricsify.com** as new lyrics providers, available both in the automatic fallback chain (`LRCLIB → NetEase → Lyricsify → Spotify`) and directly in the Lyrics source selector.
+- Add optional **Split view** side-by-side dual-language lyrics mode in the Lyrics panel so you can view and scroll two languages together (e.g., Original + English or Original + Romaji), synchronized line-by-line.
+- Keep original full-resolution artwork intact on disk (`?size=original`) while automatically caching and serving client-friendly 600×600 JPEGs by default (and 256×256 via `?size=thumb`) so mobile and Chromecast clients load covers reliably.
+
 ## 0.3.9
 
 - Fix Spotify lyrics fetching via Obscura CDP by also capturing Spotify's `client-token` header (from both `fetch` and `XHR`), enabling `Page.enable` before injecting the hook, and falling back to Spotify's web search DOM when resolving a track ID.

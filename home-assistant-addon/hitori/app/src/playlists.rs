@@ -324,3 +324,62 @@ pub async fn track_playlists(
     Ok(Json(json!({ "trackId": track_id, "playlists": playlists })))
 }
 
+const SAVED_FOR_LATER_NAME: &str = "Saved for Later";
+const SAVED_FOR_LATER_DESC: &str = "Tracks saved for manual review later.";
+
+/// Toggle (or add) a track in the special "Saved for Later" review playlist, creating it on first use.
+pub async fn save_for_later(
+    State(app): State<AppState>,
+    Path(track_id): Path<i64>,
+) -> ApiResult<Json<Value>> {
+    let conn = app.db.lock().unwrap();
+    if !crate::models::track_exists(&conn, track_id)? {
+        return Err(ApiError::not_found("Track not found"));
+    }
+    let existing_id: Option<i64> = conn
+        .query_row(
+            "SELECT id FROM playlists WHERE LOWER(name) = LOWER(?1) ORDER BY id LIMIT 1",
+            [SAVED_FOR_LATER_NAME],
+            |r| r.get(0),
+        )
+        .ok();
+    let playlist_id = match existing_id {
+        Some(id) => id,
+        None => {
+            let now = now_secs();
+            conn.execute(
+                "INSERT INTO playlists(name, description, cover_url, created_at, updated_at) VALUES (?1, ?2, NULL, ?3, ?4)",
+                params![SAVED_FOR_LATER_NAME, SAVED_FOR_LATER_DESC, now, now],
+            )?;
+            conn.last_insert_rowid()
+        }
+    };
+
+    let existing_entries: Vec<i64> = conn
+        .prepare("SELECT id FROM playlist_tracks WHERE playlist_id = ?1 AND track_id = ?2")?
+        .query_map(params![playlist_id, track_id], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
+
+    let saved = if existing_entries.is_empty() {
+        append_tracks(&conn, playlist_id, &[track_id])?;
+        true
+    } else {
+        conn.execute(
+            "DELETE FROM playlist_tracks WHERE playlist_id = ?1 AND track_id = ?2",
+            params![playlist_id, track_id],
+        )?;
+        conn.execute(
+            "UPDATE playlists SET updated_at = ?1 WHERE id = ?2",
+            params![now_secs(), playlist_id],
+        )?;
+        false
+    };
+
+    Ok(Json(json!({
+        "trackId": track_id,
+        "playlistId": playlist_id,
+        "playlistName": SAVED_FOR_LATER_NAME,
+        "saved": saved,
+    })))
+}
+

@@ -5,12 +5,13 @@ use crate::{
 };
 use axum::{
     body::Bytes,
-    extract::{FromRequest, Multipart, Path, Request, State},
+    extract::{FromRequest, Multipart, Path, Query, Request, State},
     http::{header, HeaderMap, HeaderValue, Method, StatusCode},
     response::{IntoResponse, Response},
     Extension, Json,
 };
 use serde_json::{json, Map, Value};
+use std::collections::HashMap;
 
 pub const MAX_UPLOAD: usize = 10 * 1024 * 1024;
 pub const UPLOAD_KINDS: &[&str] = &["background", "banner", "logo", "favicon", "playlist", "radio"];
@@ -279,22 +280,64 @@ async fn upload_response(
 }
 
 pub async fn serve_artwork(State(app): State<AppState>, Path(name): Path<String>) -> ApiResult<Response> {
-    artwork_response(&app, &name, None).await
+    artwork_response(&app, &name, None, None).await
 }
 
 pub(crate) async fn serve_session_artwork(
     State(app): State<AppState>,
     Path(name): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
     method: Method,
     headers: HeaderMap,
     session: Option<Extension<crate::auth::SessionImage>>,
 ) -> ApiResult<Response> {
-    artwork_response(&app, &name, session.map(|_| (&method, &headers))).await
+    artwork_response(
+        &app,
+        &name,
+        q.get("size").map(String::as_str),
+        session.map(|_| (&method, &headers)),
+    )
+    .await
+}
+
+/// Resize an image to fit within `max_dim × max_dim` and encode as JPEG (quality `q`),
+/// caching the result under `artwork/cache/{sha}_{max_dim}.jpg` while keeping the original intact.
+fn resize_and_cache_artwork(
+    orig_path: std::path::PathBuf,
+    cache_path: std::path::PathBuf,
+    max_dim: u32,
+    quality: u8,
+) -> Option<Vec<u8>> {
+    let raw = std::fs::read(&orig_path).ok()?;
+    let img = image::load_from_memory(&raw).ok()?;
+    let (w, h) = (img.width(), img.height());
+    // Skip re-encoding if it's already small enough in both dimensions and byte size.
+    if w <= max_dim && h <= max_dim && raw.len() <= 160 * 1024 {
+        return None;
+    }
+    let resized = if w > max_dim || h > max_dim {
+        img.resize(max_dim, max_dim, image::imageops::FilterType::Triangle)
+    } else {
+        img
+    };
+    let rgb = resized.to_rgb8();
+    let mut out = Vec::new();
+    let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, quality);
+    enc.encode_image(&rgb).ok()?;
+    if let Some(parent) = cache_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let tmp = cache_path.with_extension(format!("tmp.{}", uuid::Uuid::new_v4()));
+    if std::fs::write(&tmp, &out).is_ok() {
+        let _ = std::fs::rename(&tmp, &cache_path);
+    }
+    Some(out)
 }
 
 async fn artwork_response(
     app: &AppState,
     name: &str,
+    size_param: Option<&str>,
     conditional: Option<(&Method, &HeaderMap)>,
 ) -> ApiResult<Response> {
     let Some((sha, ext)) = name.rsplit_once('.') else {
@@ -303,7 +346,56 @@ async fn artwork_response(
     if sha.len() != 64 || !sha.chars().all(|c| c.is_ascii_hexdigit()) || !["png", "jpg", "gif", "webp"].contains(&ext) {
         return Err(ApiError::not_found("Artwork not found"));
     }
-    let bytes = Bytes::from(tokio::fs::read(app.cfg.artwork_dir().join(name)).await?);
+    let orig_path = app.cfg.artwork_dir().join(name);
+    let size_mode = size_param.unwrap_or("medium").trim().to_ascii_lowercase();
+
+    // Explicit `?size=original` / `full` always serves the untouched original file.
+    if matches!(size_mode.as_str(), "original" | "full") {
+        let bytes = Bytes::from(tokio::fs::read(&orig_path).await?);
+        return Ok(image_response(bytes, ext, conditional));
+    }
+
+    // Keep small GIFs intact so animated artwork is preserved.
+    if ext == "gif" {
+        if let Ok(meta) = tokio::fs::metadata(&orig_path).await {
+            if meta.len() <= 512 * 1024 {
+                let bytes = Bytes::from(tokio::fs::read(&orig_path).await?);
+                return Ok(image_response(bytes, ext, conditional));
+            }
+        }
+    }
+
+    let (max_dim, quality) = match size_mode.as_str() {
+        "thumb" | "sm" | "small" => (256u32, 82u8),
+        _ => (600u32, 84u8),
+    };
+
+    let cache_path = app
+        .cfg
+        .artwork_dir()
+        .join("cache")
+        .join(format!("{sha}_{max_dim}.jpg"));
+
+    if let Ok(cached) = tokio::fs::read(&cache_path).await {
+        return Ok(image_response(Bytes::from(cached), "jpg", conditional));
+    }
+
+    // Ensure the original exists before spawning the resize task.
+    if !orig_path.exists() {
+        return Err(ApiError::not_found("Artwork not found"));
+    }
+
+    let orig_clone = orig_path.clone();
+    let cache_clone = cache_path.clone();
+    if let Ok(Some(resized)) = tokio::task::spawn_blocking(move || {
+        resize_and_cache_artwork(orig_clone, cache_clone, max_dim, quality)
+    })
+    .await
+    {
+        return Ok(image_response(Bytes::from(resized), "jpg", conditional));
+    }
+
+    let bytes = Bytes::from(tokio::fs::read(&orig_path).await?);
     Ok(image_response(bytes, ext, conditional))
 }
 

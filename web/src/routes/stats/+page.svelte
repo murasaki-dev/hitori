@@ -2,13 +2,16 @@
 	import { onMount } from 'svelte';
 	import {
 		BarChart3,
+		Bookmark,
 		ChevronLeft,
 		ChevronRight,
 		Clock,
 		Compass,
 		Disc3,
 		Flame,
+		MoreHorizontal,
 		Music2,
+		Pencil,
 		Play,
 		Sparkles,
 		Tag,
@@ -26,6 +29,8 @@
 		type StatsTopTrack
 	} from '$lib/stores/api';
 	import { player } from '$lib/stores/player.svelte';
+	import { libraryStore } from '$lib/stores/library.svelte';
+	import { ui } from '$lib/stores/ui.svelte';
 	import { toast } from '$lib/stores/toast.svelte';
 	import { formatCount, formatDurationLong, timeAgo } from '$lib/format';
 	import Cover from '$lib/components/Cover.svelte';
@@ -48,6 +53,48 @@
 	let stats = $state<Stats | null>(null);
 	let loading = $state(true);
 	let error = $state('');
+	let lastDataVersion = ui.dataVersion;
+
+	$effect(() => {
+		const version = ui.dataVersion;
+		if (version === lastDataVersion) return;
+		lastDataVersion = version;
+		if (!loading) void load();
+	});
+
+	async function openEditById(trackId: number) {
+		try {
+			const track = await api.track(trackId);
+			ui.openEdit(track);
+		} catch (caught) {
+			toast.error(caught instanceof Error ? caught.message : 'Could not load track details');
+		}
+	}
+
+	async function openMenuById(trackId: number, event: MouseEvent) {
+		event.preventDefault();
+		event.stopPropagation();
+		try {
+			const track = await api.track(trackId);
+			ui.openTrackMenu(track, event, { onchanged: () => void load() });
+		} catch (caught) {
+			toast.error(caught instanceof Error ? caught.message : 'Could not load track details');
+		}
+	}
+
+	async function saveForLaterById(trackId: number) {
+		try {
+			const res = await api.saveForLater(trackId);
+			void libraryStore.refreshPlaylists();
+			if (res.saved) {
+				toast.success(`Saved to "${res.playlistName}"`);
+			} else {
+				toast.push(`Removed from "${res.playlistName}"`);
+			}
+		} catch (caught) {
+			toast.error(caught instanceof Error ? caught.message : 'Could not update Saved for Later');
+		}
+	}
 
 	let wrappedOpen = $state(false);
 	let wrappedSlide = $state(0);
@@ -569,7 +616,7 @@
 			{#if stats.topTracks.length}
 				<div class="leaderboard">
 					{#each stats.topTracks as row, index (row.trackId)}
-						<div class="leaderrow">
+						<div class="leaderrow" role="listitem" oncontextmenu={(event) => void openMenuById(row.trackId, event)}>
 							<span class="rank" class:top={index < 3}>#{index + 1}</span>
 							<Cover src={row.artworkUrl} alt="" />
 							<span class="leadertext">
@@ -578,6 +625,24 @@
 							</span>
 							<span class="leaderplays">
 								{playCountLabel(row.plays)}
+								<button
+									class="iconbtn"
+									type="button"
+									onclick={() => void openEditById(row.trackId)}
+									aria-label={`Edit metadata for ${row.title}`}
+									title="Edit metadata"
+								>
+									<Pencil size={12} />
+								</button>
+								<button
+									class="iconbtn"
+									type="button"
+									onclick={(event) => void openMenuById(row.trackId, event)}
+									aria-label={`More actions for ${row.title}`}
+									title="Track actions (lyrics, playlists, match…)"
+								>
+									<MoreHorizontal size={13} />
+								</button>
 								<button
 									class="iconbtn"
 									type="button"
@@ -730,12 +795,12 @@
 							<th class="albumcell"><span>Album</span></th>
 							<th style="width:92px"><span>Source</span></th>
 							<th style="width:150px"><span>Played</span></th>
-							<th style="width:36px" aria-label="Play"></th>
+							<th style="width:124px" aria-label="Actions"></th>
 						</tr>
 					</thead>
 					<tbody>
 						{#each stats.recentPlays as event (event.eventId)}
-							<tr>
+							<tr oncontextmenu={(e) => void openMenuById(event.trackId, e)}>
 								<td>
 									<div class="trackcell">
 										<Cover src={event.artworkUrl} alt="" />
@@ -752,24 +817,53 @@
 									{playAtLabel(event.playedAt)}
 								</td>
 								<td>
-									<button
-										class="iconbtn"
-										type="button"
-										onclick={() =>
-											playTrack({
-												trackId: event.trackId,
-												title: event.title,
-												artist: event.artist,
-												album: event.album,
-												artworkUrl: event.artworkUrl,
-												plays: 1,
-												listenedSecs: event.listenedSecs
-											})}
-										aria-label={`Play ${event.title}`}
-										title="Play"
-									>
-										<Play size={13} />
-									</button>
+									<div class="rowactions">
+										<button
+											class="iconbtn"
+											type="button"
+											onclick={() => void saveForLaterById(event.trackId)}
+											aria-label={`Save ${event.title} for later`}
+											title="Save for later"
+										>
+											<Bookmark size={13} />
+										</button>
+										<button
+											class="iconbtn"
+											type="button"
+											onclick={() => void openEditById(event.trackId)}
+											aria-label={`Edit metadata for ${event.title}`}
+											title="Edit metadata"
+										>
+											<Pencil size={13} />
+										</button>
+										<button
+											class="iconbtn"
+											type="button"
+											onclick={(e) => void openMenuById(event.trackId, e)}
+											aria-label={`Actions for ${event.title}`}
+											title="Track actions (lyrics, playlists, match…)"
+										>
+											<MoreHorizontal size={13} />
+										</button>
+										<button
+											class="iconbtn"
+											type="button"
+											onclick={() =>
+												playTrack({
+													trackId: event.trackId,
+													title: event.title,
+													artist: event.artist,
+													album: event.album,
+													artworkUrl: event.artworkUrl,
+													plays: 1,
+													listenedSecs: event.listenedSecs
+												})}
+											aria-label={`Play ${event.title}`}
+											title="Play"
+										>
+											<Play size={13} />
+										</button>
+									</div>
 								</td>
 							</tr>
 						{/each}

@@ -10,6 +10,7 @@
 		GripVertical,
 		ListMusic,
 		MoreHorizontal,
+		Pencil,
 		Play,
 		Plus,
 		Search,
@@ -464,6 +465,15 @@
 											<ChevronDown size={12} />
 										</button>
 									</div>
+									<button
+										class="iconbtn"
+										type="button"
+										onclick={() => ui.openEdit(entry.track)}
+										aria-label={`Edit metadata for ${entry.track.title}`}
+										title="Edit metadata"
+									>
+										<Pencil size={13} />
+									</button>
 									<button
 										class="iconbtn"
 										type="button"

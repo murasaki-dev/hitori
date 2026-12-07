@@ -3,6 +3,7 @@
 	import { goto } from '$app/navigation';
 	import {
 		ArrowUpRight,
+		Bookmark,
 		Disc3,
 		FileText,
 		Info,
@@ -211,6 +212,25 @@
 		}
 	}
 
+	async function saveForLater() {
+		act(() => {
+			void api
+				.saveForLater(track.id)
+				.then((result) => {
+					void libraryStore.refreshPlaylists();
+					onchanged?.();
+					if (result.saved) {
+						toast.success(`Saved to "${result.playlistName}"`);
+					} else {
+						toast.push(`Removed from "${result.playlistName}"`);
+					}
+				})
+				.catch((error) =>
+					toast.error(error instanceof Error ? error.message : 'Could not update Saved for Later')
+				);
+		});
+	}
+
 	async function refreshArtwork() {
 		act(() => {
 			void api
@@ -286,6 +306,9 @@
 		<Tag size={14} /> Search tags…
 	</button>
 	<div class="menuseparator"></div>
+	<button type="button" role="menuitem" onclick={saveForLater}>
+		<Bookmark size={14} /> Save for later
+	</button>
 	<button type="button" role="menuitem" onclick={() => act(() => onaddplaylist(track))}>
 		<ListMusic size={14} /> Add to playlist…
 	</button>

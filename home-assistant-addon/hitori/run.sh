@@ -80,7 +80,9 @@ cleanup() {
         fi
     done
     if [ "${PG_STARTED}" = "true" ] && [ -n "${PG_BIN_DIR}" ]; then
-        timeout 5 su -s /bin/bash postgres -c "${PG_BIN_DIR}/pg_ctl -D '${PG_DATA}' -m immediate stop" >/dev/null 2>&1 || true
+        timeout 12 su -s /bin/bash postgres -c "${PG_BIN_DIR}/pg_ctl -D '${PG_DATA}' -m fast stop" >/dev/null 2>&1 \
+            || timeout 5 su -s /bin/bash postgres -c "${PG_BIN_DIR}/pg_ctl -D '${PG_DATA}' -m immediate stop" >/dev/null 2>&1 \
+            || true
     fi
 }
 
@@ -118,11 +120,13 @@ start_local_audiomuse() {
     fi
 
     # Always enforce loopback-only dedicated port (avoids collisions with host services on 5432).
+    # recovery_init_sync_method = syncfs prevents 90s+ per-file fsync stalls after an unclean stop.
     cat > "${PG_DATA}/postgresql.auto.conf" <<PGCONF
 listen_addresses = '127.0.0.1'
 port = ${PG_PORT}
 max_connections = 20
 shared_buffers = 32MB
+recovery_init_sync_method = syncfs
 PGCONF
     chown postgres:postgres "${PG_DATA}/postgresql.auto.conf"
 
@@ -132,11 +136,11 @@ PGCONF
     fi
 
     bashio::log.info "Starting embedded PostgreSQL for AudioMuse-AI on 127.0.0.1:${PG_PORT}..."
-    su -s /bin/bash postgres -c "${PG_BIN_DIR}/pg_ctl -D '${PG_DATA}' -l '${PG_DATA}/postgres.log' start" >/dev/null || true
+    su -s /bin/bash postgres -c "${PG_BIN_DIR}/pg_ctl -D '${PG_DATA}' -l '${PG_DATA}/postgres.log' -W start" >/dev/null || true
     PG_STARTED="true"
 
     local pg_ready="false"
-    for _ in $(seq 1 30); do
+    for _ in $(seq 1 90); do
         if "${PG_BIN_DIR}/pg_isready" -h 127.0.0.1 -p "${PG_PORT}" >/dev/null 2>&1; then
             pg_ready="true"
             break
@@ -145,7 +149,7 @@ PGCONF
     done
 
     if [ "${pg_ready}" != "true" ]; then
-        bashio::log.warning "Embedded PostgreSQL did not become ready within 30s; skipping AudioMuse-AI"
+        bashio::log.warning "Embedded PostgreSQL did not become ready within 90s; skipping AudioMuse-AI"
         tail -n 15 "${PG_DATA}/postgres.log" 2>/dev/null || true
         return 1
     fi

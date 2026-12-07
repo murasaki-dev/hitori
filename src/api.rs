@@ -220,6 +220,7 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/api/tracks/{id}/tags", put(library::put_track_tags))
         .route("/api/tracks/{id}/playlists", get(playlists::track_playlists))
+        .route("/api/tracks/{id}/save-for-later", post(playlists::save_for_later))
         .route("/api/tracks/{id}/stream", get(stream::stream_track))
         .route(
             "/api/tracks/{id}/artwork",
@@ -228,6 +229,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/tracks/{id}/lyrics", get(library::get_lyrics).put(library::put_lyrics))
         .route("/api/lyrics/romaji", post(romaji::convert_handler))
         .route("/api/lyrics/translate", post(romaji::translate_handler))
+        .route("/api/lyrics/search", get(metadata::search_lyrics_handler))
         .route("/api/tracks/{id}/refresh/lyrics", post(metadata::refresh_lyrics_handler))
         .route("/api/tracks/{id}/refresh/artwork", post(metadata::refresh_artwork_handler))
         .route("/api/tracks/{id}/recognize", post(recognition::recognize_track_handler))

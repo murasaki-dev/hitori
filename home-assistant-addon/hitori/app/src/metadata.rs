@@ -285,6 +285,80 @@ fn select_lyrics(items: &[Value], track_duration: f64) -> Option<Lyrics> {
     Some((synced, plain))
 }
 
+/// Strip common title suffixes/parentheticals like `(feat. ...)`, `[Official Video]`, `(Remastered 2021)`
+/// so fuzzy lyrics search finds tracks whose metadata differs slightly from the provider.
+fn clean_title_for_search(title: &str) -> String {
+    let mut out = String::with_capacity(title.len());
+    let mut depth_paren = 0usize;
+    let mut depth_brack = 0usize;
+    let mut depth_jp = 0usize;
+    for ch in title.chars() {
+        match ch {
+            '(' | '（' => {
+                depth_paren += 1;
+                continue;
+            }
+            ')' | '）' => {
+                depth_paren = depth_paren.saturating_sub(1);
+                continue;
+            }
+            '[' => {
+                depth_brack += 1;
+                continue;
+            }
+            ']' => {
+                depth_brack = depth_brack.saturating_sub(1);
+                continue;
+            }
+            '【' => {
+                depth_jp += 1;
+                continue;
+            }
+            '】' => {
+                depth_jp = depth_jp.saturating_sub(1);
+                continue;
+            }
+            _ => {}
+        }
+        if depth_paren == 0 && depth_brack == 0 && depth_jp == 0 {
+            out.push(ch);
+        }
+    }
+    let mut trimmed = out.trim().to_string();
+    let lower = trimmed.to_ascii_lowercase();
+    for sep in [" feat.", " ft.", " featuring ", " - remastered", " - single", " - radio edit"] {
+        if let Some(idx) = lower.find(sep) {
+            trimmed.truncate(idx);
+            break;
+        }
+    }
+    let cleaned = trimmed.split_whitespace().collect::<Vec<_>>().join(" ");
+    if cleaned.is_empty() {
+        title.trim().to_string()
+    } else {
+        cleaned
+    }
+}
+
+/// Extract the primary artist name by dropping secondary collaborators (`feat.`, `,`, `&`, `/`, `CV:`).
+fn primary_artist_for_search(artist: &str) -> String {
+    let trimmed = artist.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("Unknown Artist") {
+        return String::new();
+    }
+    let mut best = trimmed;
+    let lower = trimmed.to_ascii_lowercase();
+    for sep in [" feat.", " ft.", " featuring ", " with ", " & ", " / ", " × ", ",", ";", "、", "（cv", "(cv"] {
+        if let Some(idx) = lower.find(sep) {
+            let candidate = trimmed[..idx].trim();
+            if !candidate.is_empty() && candidate.len() < best.len() {
+                best = candidate;
+            }
+        }
+    }
+    best.to_string()
+}
+
 pub async fn fetch_lyrics(
     app: &AppState,
     title: &str,
@@ -323,6 +397,70 @@ pub async fn fetch_lyrics(
         if resp.status().is_success() {
             if let Ok(Value::Array(list)) = resp.json::<Value>().await {
                 items.extend(list);
+            }
+        }
+    }
+
+    // If strict track_name + artist_name didn't find synced lyrics, try LRCLIB's fuzzy `?q=` search
+    // with cleaned title & primary artist (the same search lrclib.net's website uses).
+    let has_synced_so_far = items
+        .iter()
+        .any(|v| usable_candidate(v) && str_field(v, "syncedLyrics").is_some());
+    if !has_synced_so_far {
+        let clean_title = clean_title_for_search(title);
+        let primary_artist = primary_artist_for_search(artist);
+        let fuzzy_q = if primary_artist.is_empty() {
+            clean_title.clone()
+        } else {
+            format!("{primary_artist} {clean_title}")
+        };
+        if !fuzzy_q.trim().is_empty() {
+            app.limiter.wait().await;
+            if let Ok(resp) = app
+                .http
+                .get("https://lrclib.net/api/search")
+                .query(&[("q", fuzzy_q.as_str())])
+                .send()
+                .await
+            {
+                if resp.status().is_success() {
+                    if let Ok(Value::Array(list)) = resp.json::<Value>().await {
+                        items.extend(list);
+                    }
+                }
+            }
+        }
+
+        // Last resort: search by cleaned title alone and keep candidates that match duration or artist.
+        let still_empty = !items.iter().any(usable_candidate);
+        if still_empty && !clean_title.is_empty() && !primary_artist.is_empty() {
+            app.limiter.wait().await;
+            if let Ok(resp) = app
+                .http
+                .get("https://lrclib.net/api/search")
+                .query(&[("q", clean_title.as_str())])
+                .send()
+                .await
+            {
+                if resp.status().is_success() {
+                    if let Ok(Value::Array(list)) = resp.json::<Value>().await {
+                        for item in list {
+                            let item_title = str_field(&item, "trackName").unwrap_or_default();
+                            let item_artist = str_field(&item, "artistName").unwrap_or_default();
+                            let title_ok = token_overlap_score(&clean_title, &item_title) >= 0.5;
+                            let artist_ok = token_overlap_score(&primary_artist, &item_artist) >= 0.4;
+                            let dur_ok = duration > 0.0
+                                && item
+                                    .get("duration")
+                                    .and_then(|d| d.as_f64())
+                                    .map(|d| (d - duration).abs() <= 6.0)
+                                    .unwrap_or(false);
+                            if title_ok && (artist_ok || dur_ok) {
+                                items.push(item);
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -510,12 +648,272 @@ async fn fetch_spotify_lyrics(
     Ok((synced, plain))
 }
 
+fn html_unescape_basic(s: &str) -> String {
+    s.replace("&amp;", "&")
+        .replace("&quot;", "\"")
+        .replace("&#039;", "'")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&nbsp;", " ")
+}
+
+fn strip_html_tags(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut in_tag = false;
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'<' {
+            // Convert <br> / <br/> / </p> / </div> to newline.
+            let rest = &s[i..];
+            let lower: String = rest.chars().take(6).collect::<String>().to_ascii_lowercase();
+            if lower.starts_with("<br") || lower.starts_with("</p") || lower.starts_with("</div") {
+                out.push('\n');
+            }
+            in_tag = true;
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'>' {
+            in_tag = false;
+            i += 1;
+            continue;
+        }
+        if !in_tag {
+            let ch = s[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            i += 1;
+        }
+    }
+    html_unescape_basic(&out)
+}
+
+fn normalize_match_text(s: &str) -> String {
+    s.chars()
+        .filter(|c| c.is_alphanumeric() || c.is_whitespace())
+        .collect::<String>()
+        .to_lowercase()
+}
+
+fn token_overlap_score(a: &str, b: &str) -> f64 {
+    let a_norm = normalize_match_text(a);
+    let b_norm = normalize_match_text(b);
+    if a_norm.is_empty() || b_norm.is_empty() {
+        return 0.0;
+    }
+    if a_norm == b_norm {
+        return 1.0;
+    }
+    if b_norm.contains(&a_norm) || a_norm.contains(&b_norm) {
+        return 0.85;
+    }
+    let a_words: Vec<&str> = a_norm.split_whitespace().collect();
+    if a_words.is_empty() {
+        return 0.0;
+    }
+    let hits = a_words.iter().filter(|w| b_norm.contains(*w)).count();
+    hits as f64 / a_words.len() as f64
+}
+
+/// Fetch synced LRC lyrics from NetEase Cloud Music (strong coverage for Japanese/Anime/Asian & global tracks).
+async fn fetch_netease_lyrics(
+    app: &AppState,
+    title: &str,
+    artist: &str,
+    duration: f64,
+) -> Option<Lyrics> {
+    let clean_title = clean_title_for_search(title);
+    let primary_artist = primary_artist_for_search(artist);
+    let query = if primary_artist.is_empty() {
+        clean_title.clone()
+    } else {
+        format!("{clean_title} {primary_artist}")
+    };
+    app.limiter.wait().await;
+    let resp = app
+        .http
+        .get("https://music.163.com/api/search/get/web")
+        .header("Referer", "https://music.163.com/")
+        .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126.0.0.0 Safari/537.36")
+        .query(&[("s", query.as_str()), ("type", "1"), ("limit", "8"), ("offset", "0")])
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let v: Value = resp.json().await.ok()?;
+    let songs = v.pointer("/result/songs").and_then(|s| s.as_array())?;
+
+    // Pick the best matching song by title/artist overlap + duration proximity.
+    let mut best: Option<(f64, i64)> = None;
+    for song in songs {
+        let Some(song_id) = song.get("id").and_then(Value::as_i64) else { continue };
+        let name = song.get("name").and_then(Value::as_str).unwrap_or("");
+        let artists_joined = song
+            .get("artists")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|a| a.get("name").and_then(Value::as_str))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .unwrap_or_default();
+        let title_score = token_overlap_score(title, name);
+        let artist_score = if artist.is_empty() || artist.eq_ignore_ascii_case("Unknown Artist") {
+            0.5
+        } else {
+            token_overlap_score(artist, &artists_joined)
+        };
+        if title_score < 0.35 && artist_score < 0.35 {
+            continue;
+        }
+        let dur_secs = song.get("duration").and_then(Value::as_f64).unwrap_or(0.0) / 1000.0;
+        let dur_penalty = if duration > 0.0 && dur_secs > 0.0 {
+            let diff = (dur_secs - duration).abs();
+            if diff > 25.0 {
+                0.5
+            } else {
+                (diff / 50.0).min(0.4)
+            }
+        } else {
+            0.0
+        };
+        let score = title_score * 0.65 + artist_score * 0.35 - dur_penalty;
+        if best.map(|(s, _)| score > s).unwrap_or(true) {
+            best = Some((score, song_id));
+        }
+    }
+
+    let (_, song_id) = best?;
+    app.limiter.wait().await;
+    let lyr_resp = app
+        .http
+        .get("https://music.163.com/api/song/lyric")
+        .header("Referer", "https://music.163.com/")
+        .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126.0.0.0 Safari/537.36")
+        .query(&[("id", song_id.to_string().as_str()), ("lv", "1"), ("tv", "-1")])
+        .send()
+        .await
+        .ok()?;
+    if !lyr_resp.status().is_success() {
+        return None;
+    }
+    let lv: Value = lyr_resp.json().await.ok()?;
+    let raw = lv.pointer("/lrc/lyric").and_then(Value::as_str)?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let (synced, plain) = crate::scanner::classify_lyrics(raw);
+    if synced.is_none() && plain.is_none() {
+        return None;
+    }
+    let plain = plain.or_else(|| synced.as_deref().map(crate::scanner::strip_timestamps));
+    Some((synced, plain))
+}
+
+/// Fetch synced LRC lyrics from Lyricsify.com.
+async fn fetch_lyricsify_lyrics(
+    app: &AppState,
+    title: &str,
+    artist: &str,
+) -> Option<Lyrics> {
+    let clean_title = clean_title_for_search(title);
+    let primary_artist = primary_artist_for_search(artist);
+    let query = if primary_artist.is_empty() {
+        clean_title
+    } else {
+        format!("{primary_artist} {clean_title}")
+    };
+    app.limiter.wait().await;
+    let resp = app
+        .http
+        .get("https://www.lyricsify.com/search")
+        .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126.0.0.0 Safari/537.36")
+        .header("Accept", "text/html,application/xhtml+xml")
+        .query(&[("q", query.as_str())])
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let html = resp.text().await.ok()?;
+    // Extract candidate `/lyrics/...` hrefs from search results.
+    let mut best_href: Option<(f64, String)> = None;
+    let needle = "href=\"/lyrics/";
+    let mut pos = 0;
+    while let Some(idx) = html[pos..].find(needle) {
+        let start = pos + idx + 6; // starts at "/lyrics/..."
+        let Some(end_rel) = html[start..].find('"') else { break };
+        let href = &html[start..start + end_rel];
+        pos = start + end_rel;
+        if href.contains('?') || href.len() < 10 {
+            continue;
+        }
+        let slug = href.trim_start_matches("/lyrics/").replace('-', " ");
+        let score = token_overlap_score(title, &slug) * 0.65
+            + token_overlap_score(artist, &slug) * 0.35;
+        if best_href.as_ref().map(|(s, _)| score > *s).unwrap_or(true) {
+            best_href = Some((score, href.to_string()));
+        }
+        if best_href.as_ref().is_some_and(|(s, _)| *s >= 0.9) {
+            break;
+        }
+    }
+    let (_, href) = best_href?;
+    app.limiter.wait().await;
+    let page_url = format!("https://www.lyricsify.com{href}");
+    let page_resp = app
+        .http
+        .get(&page_url)
+        .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126.0.0.0 Safari/537.36")
+        .header("Referer", "https://www.lyricsify.com/")
+        .send()
+        .await
+        .ok()?;
+    if !page_resp.status().is_success() {
+        return None;
+    }
+    let page_html = page_resp.text().await.ok()?;
+    // Lyricsify renders LRC inside `<div id="lyrics_<id>_details" ...>...</div>`.
+    let marker = "_details\"";
+    let idx = page_html.find(marker)?;
+    let after_marker = &page_html[idx..];
+    let gt = after_marker.find('>')?;
+    let body_start = &after_marker[gt + 1..];
+    let end_div = body_start.find("</div>")?;
+    let raw_text = strip_html_tags(&body_start[..end_div]);
+    // Keep LRC lines (strip trailing watermark/footer lines if any).
+    let cleaned_lines: Vec<&str> = raw_text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.to_ascii_lowercase().contains("lyricsify.com"))
+        .collect();
+    if cleaned_lines.is_empty() {
+        return None;
+    }
+    let joined = cleaned_lines.join("\n");
+    let (synced, plain) = crate::scanner::classify_lyrics(&joined);
+    if synced.is_none() && plain.is_none() {
+        return None;
+    }
+    let plain = plain.or_else(|| synced.as_deref().map(crate::scanner::strip_timestamps));
+    Some((synced, plain))
+}
+
 /// Fetch lyrics for a track. `force` overwrites existing lyrics (including manual).
 pub async fn refresh_lyrics(app: &AppState, id: i64, force: bool) -> ApiResult<bool> {
     Ok(refresh_lyrics_from(app, id, force, "auto").await?.is_some())
 }
 
-/// Fetch lyrics using a chosen provider: `"auto"` (LRCLIB with Spotify fallback), `"lrclib"`, or `"spotify"`.
+/// Fetch lyrics using a chosen provider: `"auto"` (LRCLIB → NetEase → Lyricsify → Spotify),
+/// `"lrclib"`, `"netease"`, `"lyricsify"`, or `"spotify"`.
 /// Returns `Ok(Some(source_name))` when lyrics were updated, or `Ok(None)` when none were found.
 pub async fn refresh_lyrics_from(
     app: &AppState,
@@ -525,15 +923,14 @@ pub async fn refresh_lyrics_from(
 ) -> ApiResult<Option<&'static str>> {
     let source = match source.trim().to_ascii_lowercase().as_str() {
         "lrclib" => "lrclib",
+        "netease" => "netease",
+        "lyricsify" => "lyricsify",
         "spotify" => "spotify",
         _ => "auto",
     };
     let key = load_key(app, id)?;
     if !force {
         let conn = app.db.lock().unwrap();
-        if !crate::providers::is_enabled(&conn, "lrclib") && !has_spotify_auth_cookies(app) {
-            return Ok(None);
-        }
         let has: bool = conn.query_row(
             "SELECT lyrics_source IS NOT NULL FROM tracks WHERE id=?1",
             [id],
@@ -546,32 +943,69 @@ pub async fn refresh_lyrics_from(
 
     let mut chosen: Option<(Lyrics, &'static str)> = None;
 
-    if source == "spotify" {
-        match fetch_spotify_lyrics(app, id, &key.title, &key.artist).await {
-            Ok(lyrics) => chosen = Some((lyrics, "spotify")),
-            Err(err) => {
-                tracing::warn!("spotify lyrics failed for track {id} ({} - {}): {err}", key.artist, key.title);
-                if force {
-                    return Err(crate::error::ApiError::unavailable(err));
+    match source {
+        "spotify" => {
+            match fetch_spotify_lyrics(app, id, &key.title, &key.artist).await {
+                Ok(lyrics) => chosen = Some((lyrics, "spotify")),
+                Err(err) => {
+                    tracing::warn!("spotify lyrics failed for track {id} ({} - {}): {err}", key.artist, key.title);
+                    if force {
+                        return Err(crate::error::ApiError::unavailable(err));
+                    }
                 }
             }
         }
-    } else {
-        let lrclib = fetch_lyrics(app, &key.title, &key.artist, &key.album, key.duration).await;
-        let has_synced = lrclib.as_ref().is_some_and(|(s, _)| s.is_some());
-        if let Some(lyrics) = lrclib {
-            chosen = Some((lyrics, "lrclib"));
+        "netease" => {
+            if let Some(lyrics) = fetch_netease_lyrics(app, &key.title, &key.artist, key.duration).await {
+                chosen = Some((lyrics, "netease"));
+            }
         }
-        // In "auto" mode, fall back to Spotify when LRCLIB has no synced lyrics and Spotify cookies exist.
-        if source == "auto" && !has_synced && has_spotify_auth_cookies(app) {
-            match fetch_spotify_lyrics(app, id, &key.title, &key.artist).await {
-                Ok(sp_lyrics) => {
-                    if sp_lyrics.0.is_some() || chosen.is_none() {
-                        chosen = Some((sp_lyrics, "spotify"));
+        "lyricsify" => {
+            if let Some(lyrics) = fetch_lyricsify_lyrics(app, &key.title, &key.artist).await {
+                chosen = Some((lyrics, "lyricsify"));
+            }
+        }
+        "lrclib" => {
+            if let Some(lyrics) = fetch_lyrics(app, &key.title, &key.artist, &key.album, key.duration).await {
+                chosen = Some((lyrics, "lrclib"));
+            }
+        }
+        _ => {
+            // Auto chain: LRCLIB → NetEase (great for JP/Anime/Asian synced LRC) → Lyricsify → Spotify.
+            let lrclib_enabled = {
+                let conn = app.db.lock().unwrap();
+                crate::providers::is_enabled(&conn, "lrclib")
+            };
+            if lrclib_enabled {
+                if let Some(lyrics) = fetch_lyrics(app, &key.title, &key.artist, &key.album, key.duration).await {
+                    chosen = Some((lyrics, "lrclib"));
+                }
+            }
+            let has_synced = |c: &Option<(Lyrics, &str)>| c.as_ref().is_some_and(|((s, _), _)| s.is_some());
+            if !has_synced(&chosen) {
+                if let Some(ne) = fetch_netease_lyrics(app, &key.title, &key.artist, key.duration).await {
+                    if ne.0.is_some() || chosen.is_none() {
+                        chosen = Some((ne, "netease"));
                     }
                 }
-                Err(err) => {
-                    tracing::debug!("spotify lyrics fallback failed for {id}: {err}");
+            }
+            if !has_synced(&chosen) {
+                if let Some(lf) = fetch_lyricsify_lyrics(app, &key.title, &key.artist).await {
+                    if lf.0.is_some() || chosen.is_none() {
+                        chosen = Some((lf, "lyricsify"));
+                    }
+                }
+            }
+            if !has_synced(&chosen) && has_spotify_auth_cookies(app) {
+                match fetch_spotify_lyrics(app, id, &key.title, &key.artist).await {
+                    Ok(sp_lyrics) => {
+                        if sp_lyrics.0.is_some() || chosen.is_none() {
+                            chosen = Some((sp_lyrics, "spotify"));
+                        }
+                    }
+                    Err(err) => {
+                        tracing::debug!("spotify lyrics fallback failed for {id}: {err}");
+                    }
                 }
             }
         }
@@ -642,6 +1076,246 @@ pub async fn refresh_lyrics_handler(
         "source": source,
         "track": crate::models::get_track(&conn, id)?
     })))
+}
+
+async fn search_lrclib_candidates(app: &AppState, q: &str) -> Vec<Value> {
+    let mut out = Vec::new();
+    let Ok(resp) = app
+        .http
+        .get("https://lrclib.net/api/search")
+        .query(&[("q", q)])
+        .send()
+        .await
+    else {
+        return out;
+    };
+    if !resp.status().is_success() {
+        return out;
+    }
+    let Ok(Value::Array(list)) = resp.json::<Value>().await else {
+        return out;
+    };
+    let mut seen = std::collections::HashSet::new();
+    for item in list {
+        if !usable_candidate(&item) || !seen.insert(dedup_key(&item)) {
+            continue;
+        }
+        let Some((synced, plain)) = pick_lyrics(&item) else { continue };
+        let id = item
+            .get("id")
+            .and_then(|v| v.as_i64())
+            .map(|n| format!("lrclib:{n}"))
+            .unwrap_or_else(|| format!("lrclib:{}", out.len()));
+        out.push(json!({
+            "id": id,
+            "source": "lrclib",
+            "title": str_field(&item, "trackName").unwrap_or_default(),
+            "artist": str_field(&item, "artistName").unwrap_or_default(),
+            "album": str_field(&item, "albumName").unwrap_or_default(),
+            "durationSecs": item.get("duration").and_then(|d| d.as_f64()),
+            "hasSynced": synced.is_some(),
+            "synced": synced,
+            "plain": plain,
+        }));
+        if out.len() >= 12 {
+            break;
+        }
+    }
+    out
+}
+
+async fn search_netease_candidates(app: &AppState, q: &str) -> Vec<Value> {
+    let mut out = Vec::new();
+    let Ok(resp) = app
+        .http
+        .get("https://music.163.com/api/search/get/web")
+        .header("Referer", "https://music.163.com/")
+        .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126.0.0.0 Safari/537.36")
+        .query(&[("s", q), ("type", "1"), ("limit", "6"), ("offset", "0")])
+        .send()
+        .await
+    else {
+        return out;
+    };
+    if !resp.status().is_success() {
+        return out;
+    }
+    let Ok(v) = resp.json::<Value>().await else { return out };
+    let Some(songs) = v.pointer("/result/songs").and_then(|s| s.as_array()) else {
+        return out;
+    };
+    for song in songs.iter().take(5) {
+        let Some(song_id) = song.get("id").and_then(Value::as_i64) else { continue };
+        let Ok(lyr_resp) = app
+            .http
+            .get("https://music.163.com/api/song/lyric")
+            .header("Referer", "https://music.163.com/")
+            .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126.0.0.0 Safari/537.36")
+            .query(&[("id", song_id.to_string().as_str()), ("lv", "1"), ("tv", "-1")])
+            .send()
+            .await
+        else {
+            continue;
+        };
+        if !lyr_resp.status().is_success() {
+            continue;
+        }
+        let Ok(lv) = lyr_resp.json::<Value>().await else { continue };
+        let Some(raw) = lv.pointer("/lrc/lyric").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let (synced, plain) = crate::scanner::classify_lyrics(raw);
+        if synced.is_none() && plain.is_none() {
+            continue;
+        }
+        let plain = plain.or_else(|| synced.as_deref().map(crate::scanner::strip_timestamps));
+        let title = song.get("name").and_then(Value::as_str).unwrap_or("").to_string();
+        let artist = song
+            .get("artists")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|a| a.get("name").and_then(Value::as_str))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            })
+            .unwrap_or_default();
+        let album = song.pointer("/album/name").and_then(Value::as_str).unwrap_or("").to_string();
+        let duration_secs = song.get("duration").and_then(Value::as_f64).map(|ms| ms / 1000.0);
+        out.push(json!({
+            "id": format!("netease:{song_id}"),
+            "source": "netease",
+            "title": title,
+            "artist": artist,
+            "album": album,
+            "durationSecs": duration_secs,
+            "hasSynced": synced.is_some(),
+            "synced": synced,
+            "plain": plain,
+        }));
+    }
+    out
+}
+
+async fn search_lyricsify_candidates(app: &AppState, q: &str) -> Vec<Value> {
+    let mut out = Vec::new();
+    let Ok(resp) = app
+        .http
+        .get("https://www.lyricsify.com/search")
+        .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126.0.0.0 Safari/537.36")
+        .header("Accept", "text/html,application/xhtml+xml")
+        .query(&[("q", q)])
+        .send()
+        .await
+    else {
+        return out;
+    };
+    if !resp.status().is_success() {
+        return out;
+    }
+    let Ok(html) = resp.text().await else { return out };
+    let mut hrefs = Vec::new();
+    let needle = "href=\"/lyrics/";
+    let mut pos = 0;
+    while let Some(idx) = html[pos..].find(needle) {
+        let start = pos + idx + 6;
+        let Some(end_rel) = html[start..].find('"') else { break };
+        let href = &html[start..start + end_rel];
+        pos = start + end_rel;
+        if href.contains('?') || href.len() < 10 || hrefs.iter().any(|h| h == href) {
+            continue;
+        }
+        hrefs.push(href.to_string());
+        if hrefs.len() >= 3 {
+            break;
+        }
+    }
+    for href in hrefs {
+        let page_url = format!("https://www.lyricsify.com{href}");
+        let Ok(page_resp) = app
+            .http
+            .get(&page_url)
+            .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126.0.0.0 Safari/537.36")
+            .header("Referer", "https://www.lyricsify.com/")
+            .send()
+            .await
+        else {
+            continue;
+        };
+        if !page_resp.status().is_success() {
+            continue;
+        }
+        let Ok(page_html) = page_resp.text().await else { continue };
+        let Some(idx) = page_html.find("_details\"") else { continue };
+        let after_marker = &page_html[idx..];
+        let Some(gt) = after_marker.find('>') else { continue };
+        let body_start = &after_marker[gt + 1..];
+        let Some(end_div) = body_start.find("</div>") else { continue };
+        let raw_text = strip_html_tags(&body_start[..end_div]);
+        let cleaned_lines: Vec<&str> = raw_text
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !l.to_ascii_lowercase().contains("lyricsify.com"))
+            .collect();
+        if cleaned_lines.is_empty() {
+            continue;
+        }
+        let joined = cleaned_lines.join("\n");
+        let (synced, plain) = crate::scanner::classify_lyrics(&joined);
+        if synced.is_none() && plain.is_none() {
+            continue;
+        }
+        let plain = plain.or_else(|| synced.as_deref().map(crate::scanner::strip_timestamps));
+        let slug = href.trim_start_matches("/lyrics/").replace('/', " — ").replace('-', " ");
+        out.push(json!({
+            "id": format!("lyricsify:{href}"),
+            "source": "lyricsify",
+            "title": slug,
+            "artist": "Lyricsify",
+            "album": "",
+            "durationSecs": Value::Null,
+            "hasSynced": synced.is_some(),
+            "synced": synced,
+            "plain": plain,
+        }));
+    }
+    out
+}
+
+/// Manual text search for lyrics across LRCLIB, NetEase, and Lyricsify so the user can pick any match.
+pub async fn search_lyrics_handler(
+    State(app): State<AppState>,
+    Query(q): Query<HashMap<String, String>>,
+) -> ApiResult<Json<Value>> {
+    let query_text = q.get("q").map(|s| s.trim()).unwrap_or("");
+    if query_text.is_empty() {
+        return Ok(Json(json!({ "results": [] })));
+    }
+    let source = q
+        .get("source")
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_else(|| "all".to_string());
+
+    let mut results = Vec::new();
+    match source.as_str() {
+        "lrclib" => results.extend(search_lrclib_candidates(&app, query_text).await),
+        "netease" => results.extend(search_netease_candidates(&app, query_text).await),
+        "lyricsify" => results.extend(search_lyricsify_candidates(&app, query_text).await),
+        _ => {
+            let (lrc, ne, lf) = tokio::join!(
+                search_lrclib_candidates(&app, query_text),
+                search_netease_candidates(&app, query_text),
+                search_lyricsify_candidates(&app, query_text),
+            );
+            results.extend(lrc);
+            results.extend(ne);
+            results.extend(lf);
+        }
+    }
+
+    // Put synced results first while preserving provider relevance order within each group.
+    results.sort_by_key(|r| !r.get("hasSynced").and_then(Value::as_bool).unwrap_or(false));
+    Ok(Json(json!({ "results": results })))
 }
 
 pub async fn refresh_artwork_handler(State(app): State<AppState>, Path(id): Path<i64>) -> ApiResult<Json<Value>> {

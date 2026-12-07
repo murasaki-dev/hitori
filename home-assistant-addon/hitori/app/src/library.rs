@@ -1459,9 +1459,10 @@ pub struct LyricsBody {
     pub text: Option<String>,
     pub synced: Option<String>,
     pub plain: Option<String>,
+    pub source: Option<String>,
 }
 
-/// Manually set (or clear, with empty text) lyrics. Source becomes "manual".
+/// Manually set (or clear, with empty text) lyrics. Defaults to source "manual" unless an explicit provider is passed.
 pub async fn put_lyrics(
     State(app): State<AppState>,
     Path(id): Path<i64>,
@@ -1477,7 +1478,17 @@ pub async fn put_lyrics(
     if synced.is_some() && plain.is_none() {
         plain = synced.as_deref().map(scanner::strip_timestamps);
     }
-    let source: Option<&str> = if synced.is_none() && plain.is_none() { None } else { Some("manual") };
+    let source: Option<&str> = if synced.is_none() && plain.is_none() {
+        None
+    } else {
+        match b.source.as_deref().map(str::trim).unwrap_or("manual").to_ascii_lowercase().as_str() {
+            "lrclib" => Some("lrclib"),
+            "netease" => Some("netease"),
+            "lyricsify" => Some("lyricsify"),
+            "spotify" => Some("spotify"),
+            _ => Some("manual"),
+        }
+    };
     if source.is_none() {
         synced = None;
         plain = None;

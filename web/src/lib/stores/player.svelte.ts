@@ -127,6 +127,33 @@ class PlayerStore {
 					: null
 	);
 
+	resolveLyricsVariant(id: string | null) {
+		const variants = this.lyricsVariants;
+		if (!variants.length || !id) return null;
+		const found = variants.find((v) => v.id === id);
+		if (!found) return null;
+		if (found.kind === 'romaji') return { ...found, synced: this.generatedRomaji ?? undefined };
+		if (found.kind === 'english') {
+			const source = variants.find((v) => v.id === found.sourceVariantId);
+			if (source?.synced) return { ...found, synced: this.generatedEnglish ?? undefined };
+			return { ...found, plain: this.generatedEnglish ?? undefined };
+		}
+		return found;
+	}
+
+	lyricsLinesFor(id: string | null) {
+		return parseLrc(this.resolveLyricsVariant(id)?.synced);
+	}
+
+	lyricsPlainFor(id: string | null) {
+		const variant = this.resolveLyricsVariant(id);
+		if (!variant) return null;
+		if (variant.kind === 'plain') return variant.plain ?? null;
+		if (variant.kind === 'romaji') return this.lyricsLinesFor(id).length ? null : this.generatedRomaji;
+		if (variant.kind === 'english') return this.lyricsLinesFor(id).length ? null : this.generatedEnglish;
+		return null;
+	}
+
 	#recentTrackIds: number[] = [];
 	#queuePlaybackVersion = 0;
 	#autoQueueLookup: { queue: Track[]; version: number; pending: Promise<void> } | null = null;
@@ -1147,24 +1174,15 @@ class PlayerStore {
 		}
 	}
 
-	async selectLyricsVariant(id: string) {
+	async ensureLyricsVariant(id: string) {
 		const variant = this.lyricsVariants.find((entry) => entry.id === id);
-		if (!variant) return;
-		if (variant.kind !== 'romaji' && variant.kind !== 'english') {
-			this.lyricsVariantId = variant.id;
-			return;
-		}
-
+		if (!variant || (variant.kind !== 'romaji' && variant.kind !== 'english')) return;
 		const trackId = this.current?.id ?? 0;
-		this.lyricsVariantId = variant.id;
 
 		if (variant.kind === 'english') {
 			if (this.generatedEnglish && this.#englishTrackId === trackId) return;
 			const source = this.lyricsVariants.find((entry) => entry.id === variant.sourceVariantId);
-			if (!source) {
-				this.lyricsVariantId = null;
-				return;
-			}
+			if (!source) return;
 			const requestToken = ++this.#englishRequest;
 			const lyricsToken = this.#lyricsRequest;
 			const stillCurrent = () =>
@@ -1205,12 +1223,8 @@ class PlayerStore {
 		}
 
 		if (this.generatedRomaji && this.#romajiTrackId === trackId) return;
-
 		const source = this.lyricsVariants.find((entry) => entry.id === variant.sourceVariantId);
-		if (!source) {
-			this.lyricsVariantId = null;
-			return;
-		}
+		if (!source) return;
 
 		const requestToken = ++this.#romajiRequest;
 		const lyricsToken = this.#lyricsRequest;
@@ -1250,29 +1264,40 @@ class PlayerStore {
 		}
 	}
 
-	async refreshLyrics(source: 'auto' | 'lrclib' | 'spotify' = 'auto') {
+	async selectLyricsVariant(id: string) {
+		const variant = this.lyricsVariants.find((entry) => entry.id === id);
+		if (!variant) return;
+		this.lyricsVariantId = variant.id;
+		if (variant.kind === 'romaji' || variant.kind === 'english') {
+			await this.ensureLyricsVariant(id);
+		}
+	}
+
+	async refreshLyrics(
+		source: 'auto' | 'lrclib' | 'netease' | 'lyricsify' | 'spotify' = 'auto'
+	) {
 		const track = this.current;
 		if (!track) return;
 		this.lyricsLoading = true;
 		try {
 			const result = await api.refreshLyrics(track.id, source);
 			if (result.track) this.updateTrackMetadata(result.track);
+			const sourceName = (s?: string | null) =>
+				s === 'spotify'
+					? 'Spotify'
+					: s === 'netease'
+						? 'NetEase'
+						: s === 'lyricsify'
+							? 'Lyricsify'
+							: s === 'lrclib'
+								? 'LRCLIB'
+								: 'selected source';
 			if (result.found) {
 				await this.loadLyrics(track.id);
-				const label =
-					result.source === 'spotify'
-						? 'Spotify'
-						: result.source === 'lrclib'
-							? 'LRCLIB'
-							: 'source';
-				toast.success(`Lyrics updated from ${label}`);
+				toast.success(`Lyrics updated from ${sourceName(result.source)}`);
 			} else {
 				const label =
-					source === 'spotify'
-						? 'Spotify'
-						: source === 'lrclib'
-							? 'LRCLIB'
-							: 'LRCLIB or Spotify';
+					source === 'auto' ? 'any lyrics provider' : sourceName(source);
 				toast.push(`No lyrics found from ${label}`);
 			}
 		} catch (error) {
@@ -1287,10 +1312,33 @@ class PlayerStore {
 		if (!track) return false;
 		try {
 			this.lyrics = await api.setLyrics(track.id, text);
+			this.lyricsVariantId = null;
+			this.generatedRomaji = null;
+			this.#romajiTrackId = null;
+			this.generatedEnglish = null;
+			this.#englishTrackId = null;
 			toast.success('Lyrics saved');
 			return true;
 		} catch (error) {
 			toast.error(messageOf(error, 'Could not save lyrics'));
+			return false;
+		}
+	}
+
+	async applyLyrics(payload: { synced?: string | null; plain?: string | null; source?: string }) {
+		const track = this.current;
+		if (!track) return false;
+		try {
+			this.lyrics = await api.applyLyrics(track.id, payload);
+			this.lyricsVariantId = null;
+			this.generatedRomaji = null;
+			this.#romajiTrackId = null;
+			this.generatedEnglish = null;
+			this.#englishTrackId = null;
+			toast.success('Lyrics applied');
+			return true;
+		} catch (error) {
+			toast.error(messageOf(error, 'Could not apply lyrics'));
 			return false;
 		}
 	}

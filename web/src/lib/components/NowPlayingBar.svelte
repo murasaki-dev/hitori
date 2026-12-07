@@ -1,14 +1,17 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
 	import {
+		Bookmark,
 		Cast,
 		ChevronDown,
+		Columns2,
 		GripVertical,
 		Headphones,
 		ListMusic,
 		ListPlus,
 		Menu,
 		Monitor,
+		MoreHorizontal,
 		Music2,
 		Pause,
 		Pencil,
@@ -19,6 +22,7 @@
 		Repeat,
 		Repeat1,
 		Save,
+		Search,
 		Shuffle,
 		SkipBack,
 		SkipForward,
@@ -29,7 +33,13 @@
 		VolumeX,
 		X
 	} from 'lucide-svelte';
-	import { api, type CastDiscover, type CastReceiver, type Device } from '$lib/stores/api';
+	import {
+		api,
+		type CastDiscover,
+		type CastReceiver,
+		type Device,
+		type LyricsSearchResult
+	} from '$lib/stores/api';
 	import { player, type RemoteTarget, type SheetTab } from '$lib/stores/player.svelte';
 	import { radioStore } from '$lib/stores/radio.svelte';
 	import { appearanceStore } from '$lib/stores/appearance.svelte';
@@ -82,18 +92,169 @@
 	let marquee = $state(false);
 	let shift = $state(0);
 	let marqueeDuration = $state(16);
-	let lyricsSourceChoice = $state<'auto' | 'lrclib' | 'spotify'>('auto');
+	let lyricsSourceChoice = $state<'auto' | 'lrclib' | 'netease' | 'lyricsify' | 'spotify'>('auto');
+	let splitLyrics = $state(false);
+	let splitVariantId = $state<string | null>(null);
+	let savedForLater = $state(false);
+	let savingLater = $state(false);
+	let lyricsSearchOpen = $state(false);
+	let lyricsSearchQuery = $state('');
+	let lyricsSearchSource = $state<'all' | 'lrclib' | 'netease' | 'lyricsify'>('all');
+	let lyricsSearchLoading = $state(false);
+	let lyricsSearchResults = $state<LyricsSearchResult[]>([]);
+	let lyricsSearchError = $state('');
+	let lyricsPreviewId = $state<string | null>(null);
+	let applyingLyricsId = $state<string | null>(null);
+
+	function openLyricsSearch() {
+		const track = player.current;
+		const artist = track?.artist && track.artist !== 'Unknown Artist' ? track.artist : '';
+		lyricsSearchQuery = [artist, track?.title ?? ''].filter(Boolean).join(' ').trim();
+		lyricsSearchResults = [];
+		lyricsSearchError = '';
+		lyricsPreviewId = null;
+		lyricsSearchOpen = true;
+		if (lyricsSearchQuery) void runLyricsSearch();
+	}
+
+	async function runLyricsSearch() {
+		const q = lyricsSearchQuery.trim();
+		if (!q) return;
+		lyricsSearchLoading = true;
+		lyricsSearchError = '';
+		try {
+			const res = await api.searchLyrics(q, lyricsSearchSource);
+			lyricsSearchResults = res.results;
+		} catch (caught) {
+			lyricsSearchError = caught instanceof Error ? caught.message : 'Lyrics search failed';
+		} finally {
+			lyricsSearchLoading = false;
+		}
+	}
+
+	async function pickSearchLyrics(item: LyricsSearchResult) {
+		applyingLyricsId = item.id;
+		try {
+			const ok = await player.applyLyrics({
+				synced: item.synced,
+				plain: item.plain,
+				source: item.source
+			});
+			if (ok) lyricsSearchOpen = false;
+		} finally {
+			applyingLyricsId = null;
+		}
+	}
+
+	function lyricsSnippet(item: LyricsSearchResult): string {
+		const text = (item.plain || item.synced || '').trim();
+		return text
+			.split(/\r?\n/)
+			.map((l) => l.replace(/^\[\d{1,3}:\d{2}(?:[.:]\d{1,3})?\]\s*/, '').trim())
+			.filter(Boolean)
+			.slice(0, 4)
+			.join(' / ');
+	}
 
 	const lyricsSourceLabel = $derived.by(() => {
 		const src = player.lyrics?.source?.trim().toLowerCase();
 		if (!src) return '';
 		if (src === 'spotify') return 'Spotify';
 		if (src === 'lrclib') return 'LRCLIB';
+		if (src === 'netease') return 'NetEase';
+		if (src === 'lyricsify') return 'Lyricsify';
 		if (src === 'embedded') return 'Embedded';
 		if (src === 'manual') return 'Manual';
 		if (src === 'sidecar') return 'Sidecar';
 		return src;
 	});
+
+	const secondaryCandidates = $derived(
+		player.lyricsVariants.filter((v) => v.id !== player.activeLyricsVariant?.id)
+	);
+
+	const effectiveSplitVariantId = $derived.by(() => {
+		if (!splitLyrics || !secondaryCandidates.length) return null;
+		if (splitVariantId && secondaryCandidates.some((v) => v.id === splitVariantId)) {
+			return splitVariantId;
+		}
+		const preferred =
+			secondaryCandidates.find((v) => v.label.toLowerCase() === 'english') ??
+			secondaryCandidates.find((v) => v.kind === 'romaji') ??
+			secondaryCandidates[0];
+		return preferred?.id ?? null;
+	});
+
+	const effectiveSplitVariant = $derived(
+		effectiveSplitVariantId
+			? (player.lyricsVariants.find((v) => v.id === effectiveSplitVariantId) ?? null)
+			: null
+	);
+
+	const splitLyricsLines = $derived(
+		effectiveSplitVariantId ? player.lyricsLinesFor(effectiveSplitVariantId) : []
+	);
+	const splitLyricsPlain = $derived(
+		effectiveSplitVariantId ? player.lyricsPlainFor(effectiveSplitVariantId) : null
+	);
+	const splitSecondaryLoading = $derived(
+		Boolean(
+			effectiveSplitVariant &&
+				((effectiveSplitVariant.kind === 'romaji' && player.romajiLoading) ||
+					(effectiveSplitVariant.kind === 'english' && player.englishLoading))
+		)
+	);
+
+	$effect(() => {
+		if (splitLyrics && effectiveSplitVariantId) {
+			void player.ensureLyricsVariant(effectiveSplitVariantId);
+		}
+	});
+
+	$effect(() => {
+		const id = player.current?.id;
+		const _ver = ui.dataVersion;
+		if (!id) {
+			savedForLater = false;
+			return;
+		}
+		let cancelled = false;
+		void api
+			.trackPlaylists(id)
+			.then((res) => {
+				if (cancelled) return;
+				savedForLater = res.playlists.some(
+					(p) => p.name.trim().toLowerCase() === 'saved for later'
+				);
+			})
+			.catch(() => {
+				if (!cancelled) savedForLater = false;
+			});
+		return () => {
+			cancelled = true;
+		};
+	});
+
+	async function toggleSaveForLater() {
+		const track = player.current;
+		if (!track || savingLater) return;
+		savingLater = true;
+		try {
+			const res = await api.saveForLater(track.id);
+			savedForLater = res.saved;
+			void libraryStore.refreshPlaylists();
+			ui.notifyDataChanged();
+			if (res.saved) {
+				toast.success(`Saved to "${res.playlistName}"`);
+			} else {
+				toast.push(`Removed from "${res.playlistName}"`);
+			}
+		} catch (error) {
+			toast.error(error instanceof Error ? error.message : 'Could not update Saved for Later');
+		} finally {
+			savingLater = false;
+		}
+	}
 
 	const displayTrack = $derived(player.current ?? player.lastTrack);
 	const logo = $derived(appearanceStore.value.logoUrl || '/logo.svg');
@@ -650,6 +811,19 @@
 		{/if}
 
 		<div class="playerbarutility">
+			{#if !radioActive && player.current}
+				<button
+					class="iconbtn"
+					class:active={savedForLater}
+					type="button"
+					onclick={() => void toggleSaveForLater()}
+					disabled={savingLater}
+					aria-label={savedForLater ? 'Remove from Saved for Later' : 'Save for later'}
+					title={savedForLater ? 'Saved for Later (click to remove)' : 'Save for later (manual review playlist)'}
+				>
+					<Bookmark size={15} fill={savedForLater ? 'currentColor' : 'none'} />
+				</button>
+			{/if}
 			{#if radioActive || player.current}
 				<div class="volume-group">
 					<button
@@ -1067,6 +1241,24 @@
 						</div>
 						<div class="npactions">
 							<button
+								class={savedForLater ? 'tonal' : 'outlined'}
+								type="button"
+								onclick={() => void toggleSaveForLater()}
+								disabled={savingLater}
+								title="Add or remove this track from the Saved for Later review playlist"
+							>
+								<Bookmark size={14} fill={savedForLater ? 'currentColor' : 'none'} />
+								{savedForLater ? 'Saved for later' : 'Save for later'}
+							</button>
+							<button
+								class="outlined"
+								type="button"
+								onclick={() => player.current && ui.openEdit(player.current)}
+								title="Edit track metadata & tags"
+							>
+								<Pencil size={14} /> Edit metadata
+							</button>
+							<button
 								class="outlined"
 								type="button"
 								onclick={() => player.current && ui.openRecognize(player.current)}
@@ -1083,6 +1275,15 @@
 								title="Choose playback device"
 							>
 								<Cast size={14} /> {player.remote ? player.remote.name : 'This browser'}
+							</button>
+							<button
+								class="iconbtn"
+								type="button"
+								onclick={(event) => player.current && ui.openTrackMenu(player.current, event)}
+								aria-label="More track actions"
+								title="More track actions"
+							>
+								<MoreHorizontal size={16} />
 							</button>
 							<button
 								class="iconbtn"
@@ -1161,6 +1362,8 @@
 								>
 									<option value="auto">Auto</option>
 									<option value="lrclib">LRCLIB</option>
+									<option value="netease">NetEase (JP)</option>
+									<option value="lyricsify">Lyricsify</option>
 									<option value="spotify">Spotify</option>
 								</select>
 								<button
@@ -1171,6 +1374,14 @@
 									title="Redownload lyrics from selected source"
 								>
 									<RefreshCw size={13} class={player.lyricsLoading ? 'spin' : ''} /> Redownload
+								</button>
+								<button
+									class="textbtn"
+									type="button"
+									onclick={openLyricsSearch}
+									title="Search lyrics manually by text"
+								>
+									<Search size={13} /> Search
 								</button>
 								<button class="textbtn" type="button" onclick={openLyricsEdit} title="Edit lyrics">
 									<Pencil size={13} /> Edit
@@ -1200,6 +1411,30 @@
 											{/if}
 										</button>
 									{/each}
+									<span class="nptabspacer"></span>
+									<button
+										class="lyricstab"
+										class:active={splitLyrics}
+										type="button"
+										onclick={() => (splitLyrics = !splitLyrics)}
+										title="Show two languages side by side"
+										aria-pressed={splitLyrics}
+									>
+										<Columns2 size={11} /> Split
+									</button>
+									{#if splitLyrics && secondaryCandidates.length}
+										<select
+											class="lyricssource"
+											aria-label="Second lyrics language"
+											title="Choose second language for side-by-side view"
+											value={effectiveSplitVariantId ?? ''}
+											onchange={(event) => (splitVariantId = event.currentTarget.value)}
+										>
+											{#each secondaryCandidates as candidate (candidate.id)}
+												<option value={candidate.id}>{candidate.label}</option>
+											{/each}
+										</select>
+									{/if}
 								</div>
 							{/if}
 							{#if player.lyricsLoading}
@@ -1211,25 +1446,60 @@
 							{:else if player.lyricsLines.length}
 								<div
 									class="lyricslist"
+									class:split={splitLyrics && Boolean(effectiveSplitVariant)}
 									bind:this={lyricsList}
 									onwheel={pauseAutoScroll}
 									ontouchmove={pauseAutoScroll}
 									role="group"
 									aria-label="Synced lyrics"
 								>
-									{#each player.lyricsLines as line, index (index)}
-										<button
-											class="lyricline"
-											class:active={index === activeLine}
-											class:past={index < activeLine}
-											type="button"
-											data-line={index}
-											onclick={() => seekTo(line.time)}
-											title={`Seek to ${formatTime(line.time)}`}
-										>
-											{line.text}
-										</button>
-									{/each}
+									{#if splitLyrics && effectiveSplitVariant}
+										<div class="lyricssplithead">
+											<span>{player.activeLyricsVariant?.label ?? 'Original'}</span>
+											<span>
+												{effectiveSplitVariant.label}
+												{#if splitSecondaryLoading}
+													<span class="romajispin" aria-hidden="true" style="display:inline-block;margin-left:5px"></span>
+												{/if}
+											</span>
+										</div>
+										{#each player.lyricsLines as line, index (index)}
+											<button
+												class="lyricline splitrow"
+												class:active={index === activeLine}
+												class:past={index < activeLine}
+												type="button"
+												data-line={index}
+												onclick={() => seekTo(line.time)}
+												title={`Seek to ${formatTime(line.time)}`}
+											>
+												<span class="splitcol">{line.text}</span>
+												<span class="splitcol secondary">
+													{#if splitLyricsLines[index]?.text}
+														{splitLyricsLines[index].text}
+													{:else if splitSecondaryLoading}
+														…
+													{:else}
+														&nbsp;
+													{/if}
+												</span>
+											</button>
+										{/each}
+									{:else}
+										{#each player.lyricsLines as line, index (index)}
+											<button
+												class="lyricline"
+												class:active={index === activeLine}
+												class:past={index < activeLine}
+												type="button"
+												data-line={index}
+												onclick={() => seekTo(line.time)}
+												title={`Seek to ${formatTime(line.time)}`}
+											>
+												{line.text}
+											</button>
+										{/each}
+									{/if}
 								</div>
 								{#if manualPaused}
 									<button class="tonal" type="button" onclick={resyncLyrics} style="align-self:flex-start">
@@ -1237,7 +1507,24 @@
 									</button>
 								{/if}
 							{:else if player.lyricsPlain}
-								<div class="lyricsplain">{player.lyricsPlain}</div>
+								{#if splitLyrics && effectiveSplitVariant}
+									<div class="lyricssplitplain">
+										<div class="lyricsplaincol">
+											<div class="lyricssplitcoltitle">{player.activeLyricsVariant?.label ?? 'Original'}</div>
+											<div class="lyricsplain">{player.lyricsPlain}</div>
+										</div>
+										<div class="lyricsplaincol">
+											<div class="lyricssplitcoltitle">{effectiveSplitVariant.label}</div>
+											{#if splitSecondaryLoading}
+												<div class="loadingline">Loading {effectiveSplitVariant.label}…</div>
+											{:else}
+												<div class="lyricsplain">{splitLyricsPlain ?? ''}</div>
+											{/if}
+										</div>
+									</div>
+								{:else}
+									<div class="lyricsplain">{player.lyricsPlain}</div>
+								{/if}
 							{:else}
 								<div class="lyricsempty">
 									<Music2 size={22} />
@@ -1249,8 +1536,10 @@
 											bind:value={lyricsSourceChoice}
 											disabled={player.lyricsLoading}
 										>
-											<option value="auto">Auto (LRCLIB → Spotify)</option>
+											<option value="auto">Auto (LRCLIB → NetEase → Lyricsify → Spotify)</option>
 											<option value="lrclib">LRCLIB</option>
+											<option value="netease">NetEase (JP/Asian)</option>
+											<option value="lyricsify">Lyricsify</option>
 											<option value="spotify">Spotify</option>
 										</select>
 										<button
@@ -1259,10 +1548,13 @@
 											onclick={() => player.refreshLyrics(lyricsSourceChoice)}
 											disabled={player.lyricsLoading}
 										>
-											<RefreshCw size={13} /> Search lyrics
+											<RefreshCw size={13} /> Auto-match
+										</button>
+										<button class="outlined" type="button" onclick={openLyricsSearch}>
+											<Search size={13} /> Search manually
 										</button>
 										<button class="outlined" type="button" onclick={openLyricsEdit}>
-											<Pencil size={13} /> Add manually
+											<Pencil size={13} /> Paste lyrics
 										</button>
 									</div>
 								</div>
@@ -1427,6 +1719,97 @@
 				<Save size={14} /> {savingLyrics ? 'Saving…' : 'Save lyrics'}
 			</button>
 		</div>
+	</div>
+</Modal>
+
+<Modal open={lyricsSearchOpen} title="Search lyrics manually" wide onclose={() => (lyricsSearchOpen = false)}>
+	<div class="modalbody">
+		<form
+			class="lyrsearchbar"
+			onsubmit={(event) => {
+				event.preventDefault();
+				void runLyricsSearch();
+			}}
+		>
+			<input
+				type="search"
+				bind:value={lyricsSearchQuery}
+				placeholder="Song title, artist, Japanese or romaji title…"
+				aria-label="Search lyrics"
+			/>
+			<select
+				class="lyricssource"
+				bind:value={lyricsSearchSource}
+				aria-label="Lyrics provider"
+				onchange={() => {
+					if (lyricsSearchQuery.trim()) void runLyricsSearch();
+				}}
+			>
+				<option value="all">All providers</option>
+				<option value="lrclib">LRCLIB</option>
+				<option value="netease">NetEase (JP)</option>
+				<option value="lyricsify">Lyricsify</option>
+			</select>
+			<button class="filled" type="submit" disabled={lyricsSearchLoading || !lyricsSearchQuery.trim()}>
+				<Search size={13} /> {lyricsSearchLoading ? 'Searching…' : 'Search'}
+			</button>
+		</form>
+
+		{#if lyricsSearchError}
+			<p class="formerror" role="alert">{lyricsSearchError}</p>
+		{/if}
+
+		{#if lyricsSearchLoading}
+			<div class="loadingline" style="padding:20px 0">Searching lyrics providers…</div>
+		{:else if lyricsSearchResults.length}
+			<div class="lyrsearchlist">
+				{#each lyricsSearchResults as item (item.id)}
+					<div class="lyrsearchcard">
+						<div class="lyrsearchhead">
+							<div class="lyrsearchmeta">
+								<strong>{item.title || 'Untitled'}</strong>
+								<small>
+									{item.artist || 'Unknown artist'}
+									{#if item.album} · {item.album}{/if}
+									{#if item.durationSecs} · {formatTime(item.durationSecs)}{/if}
+								</small>
+							</div>
+							<div class="lyrsearchbadges">
+								<span class="pill" class:accent={item.hasSynced}>
+									{item.hasSynced ? 'Synced' : 'Plain'}
+								</span>
+								<span class="badge">{item.source}</span>
+							</div>
+						</div>
+						<p class="lyrsearchsnip">{lyricsSnippet(item)}</p>
+						{#if lyricsPreviewId === item.id}
+							<pre class="lyrsearchpreview">{item.synced || item.plain || ''}</pre>
+						{/if}
+						<div class="lyrsearchfoot">
+							<button
+								class="textbtn"
+								type="button"
+								onclick={() => (lyricsPreviewId = lyricsPreviewId === item.id ? null : item.id)}
+							>
+								{lyricsPreviewId === item.id ? 'Hide preview' : 'Preview full'}
+							</button>
+							<button
+								class="tonal"
+								type="button"
+								disabled={applyingLyricsId !== null}
+								onclick={() => void pickSearchLyrics(item)}
+							>
+								{applyingLyricsId === item.id ? 'Applying…' : 'Use these lyrics'}
+							</button>
+						</div>
+					</div>
+				{/each}
+			</div>
+		{:else}
+			<div class="loadingline" style="padding:18px 0">
+				No matches yet — try simplifying the title, removing version tags, or searching in Japanese/romaji.
+			</div>
+		{/if}
 	</div>
 </Modal>
 
@@ -1614,6 +1997,165 @@
 	.lyricssource:disabled {
 		opacity: 0.55;
 		cursor: default;
+	}
+
+	.lyricssplithead {
+		display: grid;
+		grid-template-columns: 1fr 1fr;
+		gap: 14px;
+		padding: 0 4px 6px;
+		margin-bottom: 4px;
+		border-bottom: 1px solid color-mix(in srgb, var(--line) 65%, transparent);
+		font-size: 10px;
+		font-weight: 700;
+		letter-spacing: 0.4px;
+		text-transform: uppercase;
+		color: var(--muted);
+		position: sticky;
+		top: 0;
+		background: var(--bg);
+		z-index: 1;
+	}
+
+	.lyricline.splitrow {
+		display: grid;
+		grid-template-columns: 1fr 1fr;
+		gap: 14px;
+		width: 100%;
+		text-align: left;
+		align-items: start;
+	}
+
+	.splitcol {
+		min-width: 0;
+		overflow-wrap: anywhere;
+	}
+
+	.splitcol.secondary {
+		opacity: 0.88;
+		border-left: 1px solid color-mix(in srgb, var(--line) 55%, transparent);
+		padding-left: 12px;
+	}
+
+	.lyricssplitplain {
+		display: grid;
+		grid-template-columns: 1fr 1fr;
+		gap: 16px;
+		overflow: auto;
+		min-height: 0;
+		flex: 1;
+	}
+
+	.lyricsplaincol {
+		min-width: 0;
+		display: flex;
+		flex-direction: column;
+		gap: 6px;
+	}
+
+	.lyricssplitcoltitle {
+		font-size: 10px;
+		font-weight: 700;
+		letter-spacing: 0.4px;
+		text-transform: uppercase;
+		color: var(--muted);
+	}
+
+	.lyrsearchbar {
+		display: flex;
+		gap: 8px;
+		align-items: center;
+		margin-bottom: 12px;
+	}
+
+	.lyrsearchbar input {
+		flex: 1;
+		min-width: 0;
+	}
+
+	.lyrsearchbar .lyricssource {
+		height: 34px;
+	}
+
+	.lyrsearchlist {
+		display: flex;
+		flex-direction: column;
+		gap: 8px;
+		max-height: 55vh;
+		overflow: auto;
+		padding-right: 4px;
+	}
+
+	.lyrsearchcard {
+		display: flex;
+		flex-direction: column;
+		gap: 6px;
+		padding: 10px 12px;
+		border-radius: 10px;
+		border: 1px solid var(--line);
+		background: color-mix(in srgb, var(--text) 3%, transparent);
+	}
+
+	.lyrsearchhead {
+		display: flex;
+		align-items: flex-start;
+		justify-content: space-between;
+		gap: 10px;
+	}
+
+	.lyrsearchmeta {
+		display: flex;
+		flex-direction: column;
+		min-width: 0;
+	}
+
+	.lyrsearchmeta strong {
+		font-size: 12px;
+		overflow-wrap: anywhere;
+	}
+
+	.lyrsearchmeta small {
+		font-size: 10.5px;
+		color: var(--muted);
+	}
+
+	.lyrsearchbadges {
+		display: flex;
+		align-items: center;
+		gap: 6px;
+		flex: none;
+	}
+
+	.lyrsearchsnip {
+		margin: 0;
+		font-size: 10.5px;
+		color: var(--muted);
+		overflow: hidden;
+		text-overflow: ellipsis;
+		display: -webkit-box;
+		-webkit-line-clamp: 2;
+		line-clamp: 2;
+		-webkit-box-orient: vertical;
+	}
+
+	.lyrsearchpreview {
+		margin: 4px 0 0;
+		padding: 8px 10px;
+		max-height: 180px;
+		overflow: auto;
+		border-radius: 8px;
+		background: color-mix(in srgb, var(--surface) 80%, #000 20%);
+		font-family: inherit;
+		font-size: 10.5px;
+		line-height: 1.5;
+		white-space: pre-wrap;
+	}
+
+	.lyrsearchfoot {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		gap: 8px;
 	}
 
 	.romajispin {
